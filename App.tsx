@@ -75,8 +75,8 @@ const App: React.FC = () => {
   const [mapDisplay, setMapDisplay] = useState<MapDisplay>(() => {
     try {
       const saved = JSON.parse(localStorage.getItem('aqx-map-display') || '{}');
-      // The date filter is about one region's record, so it starts off each visit
-      return { ...DEFAULT_MAP_DISPLAY, ...saved, filterDates: false, filterMinYear: '', filterMaxYear: '' };
+      // The well filters start off each visit: one left on from last time hides wells with nothing to say why
+      return { ...DEFAULT_MAP_DISPLAY, ...saved, minObs: 0, filterDates: false, filterMinYear: '', filterMaxYear: '' };
     } catch { return DEFAULT_MAP_DISPLAY; }
   });
   const updateMapDisplay = useCallback((patch: Partial<MapDisplay>) => {
