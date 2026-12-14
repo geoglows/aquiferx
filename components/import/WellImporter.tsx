@@ -50,9 +50,10 @@ const WellImporter: React.FC<WellImporterProps> = ({
   const [aquiferList, setAquiferList] = useState<{ id: string; name: string }[]>([]);
   const [aquifersGeojson, setAquifersGeojson] = useState<any>(null);
 
-  // Ground surface elevation lookup, for a file without a GSE column. It
-  // runs by itself once the well ID and coordinates are mapped, and Save
-  // doesn't wait for it: wells without a value are saved with a blank one.
+  // Ground surface elevation lookup, for the wells the file or the USGS gives
+  // no elevation (gseNeeded, below). It runs by itself once the well ID and
+  // coordinates are mapped, and Save doesn't wait for it: wells without a
+  // value are saved with a blank one.
   const gseRunRef = useRef(0);
   const [gseError, setGseError] = useState('');
   const [gseValues, setGseValues] = useState<Map<string, number>>(new Map());
@@ -383,7 +384,20 @@ const WellImporter: React.FC<WellImporterProps> = ({
     setUsgsRefreshLoading(false);
   };
 
-  const needsGseInterpolation = file !== null && !file.mapping['gse'] && dataSource === 'upload';
+  // The wells to look up: every row when no GSE column is mapped, else the
+  // rows whose cell is blank, 0 or not a number (the USGS has no altitude for
+  // some wells). In Append, a well the region already has with an elevation
+  // keeps that one, so it is not looked up.
+  const gseCol = file?.mapping['gse'] || '';
+  const existingWithGse = useMemo(
+    () => new Set(existingRows.filter(r => hasGse(parseFloat(r.gse))).map(r => r.well_id)), [existingRows]);
+  const gseNeeded = useMemo(() => {
+    if (!file) return [];
+    const idCol = file.mapping['well_id'];
+    return (file.data as Record<string, string>[]).filter(w =>
+      (!gseCol || !hasGse(parseFloat(w[gseCol]))) && !(importMode === 'append' && existingWithGse.has(w[idCol])));
+  }, [file, gseCol, importMode, existingWithGse]);
+  const needsGseInterpolation = gseNeeded.length > 0;
 
   const interpolateGSE = async () => {
     if (!file) return;
@@ -398,7 +412,7 @@ const WellImporter: React.FC<WellImporterProps> = ({
     const longCol = file.mapping['long'];
     // Reproject via the selected CRS so elevation queries land at real
     // lat/lng, not raw easting/northing values.
-    const wells = (file.data as Record<string, string>[])
+    const wells = gseNeeded
       .map(w => {
         const { lat, lng } = parseRowCoords(w[latCol], w[longCol]);
         return { id: w[wellIdCol], lat, lng };
@@ -432,7 +446,8 @@ const WellImporter: React.FC<WellImporterProps> = ({
   // inputs are stale is ignored when it returns
   const gseKey = needsGseInterpolation && file && file.mapping['well_id'] && file.mapping['lat'] && file.mapping['long'] &&
     crs.crsPreview?.ok !== false
-    ? [file.name, file.mapping['well_id'], file.mapping['lat'], file.mapping['long'], crs.coordinateCrs].join('|')
+    ? [file.name, file.mapping['well_id'], file.mapping['lat'], file.mapping['long'], gseCol, importMode, gseNeeded.length,
+      crs.coordinateCrs].join('|')
     : '';
   useEffect(() => {
     if (!gseKey) {
@@ -531,6 +546,10 @@ const WellImporter: React.FC<WellImporterProps> = ({
     downloadCsv(`wells-to-fix-${regionId}.csv`, ['aquifer_ids', 'well_id', 'well_name', 'latitude', 'longitude', 'row'], rows);
   };
 
+  // The file's elevation when it gives one, else the lookup's
+  const gseOf = (w: Record<string, string>, fileGse: string) =>
+    hasGse(parseFloat(fileGse)) ? fileGse : (gseValues.get(w[file?.mapping['well_id'] || ''])?.toString() ?? fileGse);
+
   const doSave = async () => {
     if (!file) return;
     setIsSaving(true);
@@ -541,7 +560,6 @@ const WellImporter: React.FC<WellImporterProps> = ({
       const wellNameCol = file.mapping['well_name'];
       const latCol = file.mapping['lat'];
       const longCol = file.mapping['long'];
-      const gseCol = file.mapping['gse'];
       const depthCol = file.mapping['well_depth'];
 
       // Reproject lat/long through the selected CRS so the CSV always
@@ -556,7 +574,7 @@ const WellImporter: React.FC<WellImporterProps> = ({
           well_name: wellNameCol ? w[wellNameCol] || '' : '',
           lat: lat !== undefined ? String(lat) : '',
           long: lng !== undefined ? String(lng) : '',
-          gse: gseCol ? w[gseCol] || '' : (gseValues.get(w[wellIdCol])?.toString() ?? ''),
+          gse: gseOf(w, gseCol ? w[gseCol] || '' : ''),
           well_depth: depthCol ? cleanDepth(w[depthCol]) : '',
           aquifer_id: aquiferId,
           aquifer_name: aquiferNameById.get(aquiferId) || '',
@@ -958,10 +976,19 @@ const WellImporter: React.FC<WellImporterProps> = ({
           return (
             <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg mb-4 text-sm text-slate-600">
               <p className="font-medium text-slate-700 mb-1">Ground surface elevation (GSE)</p>
+              {gseCol && (
+                <p className="text-xs mb-1">
+                  {gseNeeded.length} well{gseNeeded.length === 1 ? ' has' : 's have'} no elevation in{' '}
+                  {dataSource === 'usgs' ? 'the USGS records' : 'the file'}, so {gseNeeded.length === 1 ? 'it is' : 'they are'}{' '}
+                  looked up from an elevation model.
+                </p>
+              )}
               {!gseKey && !gseIsRunning && (
                 <p className="text-xs">
-                  The file has no GSE column, so it will be looked up from an elevation model once the well ID and
-                  coordinates are mapped{crs.crsPreview?.ok === false ? ' and the coordinates land inside the region' : ''}.
+                  {gseCol
+                    ? 'The lookup starts once the well ID and coordinates are mapped'
+                    : 'The file has no GSE column, so it will be looked up from an elevation model once the well ID and coordinates are mapped'}
+                  {crs.crsPreview?.ok === false ? ' and the coordinates land inside the region' : ''}.
                 </p>
               )}
               {gseIsRunning && (
