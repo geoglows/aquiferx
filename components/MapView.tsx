@@ -292,18 +292,20 @@ const MapView = forwardRef<MapViewHandle, MapViewProps>(({
     }
   }, [filterDatesEnabled]);
 
-  // Wells that pass the date filter (measurement span overlaps filter range)
+  // Wells that pass the date filter: at least one measurement of this data type inside the years. A well measured
+  // before and after them but not during them is left out.
   const dateFilterPassingWells = useMemo(() => {
     if (!filterDatesEnabled || (appliedMinYear == null && appliedMaxYear == null)) return null;
     const filterMin = appliedMinYear != null ? new Date(appliedMinYear, 0, 1).getTime() : -Infinity;
     const filterMax = appliedMaxYear != null ? new Date(appliedMaxYear, 11, 31, 23, 59, 59, 999).getTime() : Infinity;
-    // A well passes if its [earliest, latest] range overlaps [filterMin, filterMax]
     const passing = new Set<string>();
-    for (const [key, s] of wellStats) {
-      if (s.minTs <= filterMax && s.maxTs >= filterMin) passing.add(key);
+    for (const m of measurements) {
+      if (m.dataType !== selectedDataType) continue;
+      const ts = new Date(m.date).getTime();
+      if (ts >= filterMin && ts <= filterMax) passing.add(`${m.regionId}:${m.aquiferId}:${m.wellId}`);
     }
     return passing;
-  }, [wellStats, filterDatesEnabled, appliedMinYear, appliedMaxYear]);
+  }, [measurements, selectedDataType, filterDatesEnabled, appliedMinYear, appliedMaxYear]);
 
   // Notify parent of date filter changes
   useEffect(() => {
