@@ -16,7 +16,7 @@ const RegionImporter: React.FC<RegionImporterProps> = ({ existingRegionIds, onCo
   // Create mode state
   const [regionName, setRegionName] = useState('');
   const [lengthUnit, setLengthUnit] = useState<'ft' | 'm'>('ft');
-  const [singleUnit, setSingleUnit] = useState(true);
+  const [singleUnit, setSingleUnit] = useState(false);
   const [boundaryFile, setBoundaryFile] = useState<UploadedFile | null>(null);
   const [nameError, setNameError] = useState('');
 
@@ -148,8 +148,8 @@ const RegionImporter: React.FC<RegionImporterProps> = ({ existingRegionIds, onCo
                 <div>
                   <span className="text-sm font-medium text-slate-700">Single-unit region</span>
                   <p className="text-xs text-slate-500">
-                    The whole region is one unit. Turn this off to add aquifer outlines inside the region. You can
-                    change it later from the region's Edit menu, until the region has wells.
+                    The whole region is one unit, with no aquifers inside it. Leave this off to add aquifer outlines
+                    inside the region. You can change it later from the region's Edit menu, until the region has wells.
                   </p>
                 </div>
               </label>
