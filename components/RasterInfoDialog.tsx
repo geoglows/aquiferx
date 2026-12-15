@@ -78,7 +78,7 @@ const RasterInfoDialog: React.FC<RasterInfoDialogProps> = ({ meta, onClose }) =>
                 <div className={rowCls}><span className={labelCls}>Resolution</span><span className={valueCls}>{opts.spatial.resolution} cols</span></div>
                 {opts.places && (
                   <>
-                    <div className={rowCls}><span className={labelCls}>Wells at one place</span><span className={valueCls}>{opts.places.places} place{opts.places.places !== 1 ? 's' : ''} within {opts.places.meters} m, {opts.places.leftOut.length} well{opts.places.leftOut.length !== 1 ? 's' : ''} left out</span></div>
+                    <div className={rowCls}><span className={labelCls}>Nested wells</span><span className={valueCls}>{opts.places.places} place{opts.places.places !== 1 ? 's' : ''} within {opts.places.meters} m, {opts.places.leftOut.length} well{opts.places.leftOut.length !== 1 ? 's' : ''} left out</span></div>
                     <div className={rowCls}><span className={labelCls}>Kept at each</span><span className={valueCls}>{PLACE_RULE_NAMES[opts.places.rule]}{opts.places.byHand > 0 ? `; ${opts.places.byHand} picked by hand` : ''}</span></div>
                   </>
                 )}

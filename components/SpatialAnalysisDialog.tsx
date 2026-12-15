@@ -453,7 +453,7 @@ const SpatialAnalysisDialog: React.FC<SpatialAnalysisDialogProps> = ({
 
   const visibleSteps: { n: number; label: string }[] = [
     { n: 1, label: 'Temporal' },
-    ...(hasPlaceStep ? [{ n: 2, label: 'Wells at One Place' }] : []),
+    ...(hasPlaceStep ? [{ n: 2, label: 'Nested Wells' }] : []),
     { n: 3, label: 'Spatial' },
     { n: 4, label: 'Title & Run' },
   ];
@@ -721,7 +721,7 @@ const SpatialAnalysisDialog: React.FC<SpatialAnalysisDialogProps> = ({
             return (
               <div className="space-y-4">
                 <div>
-                  <h3 className="text-sm font-semibold text-slate-700 mb-1">Wells at One Place</h3>
+                  <h3 className="text-sm font-semibold text-slate-700 mb-1">Nested Wells</h3>
                   <p className="text-xs text-slate-600 leading-relaxed">
                     {placeGroups.length > 0
                       ? <>{placeGroups.length} place{placeGroups.length === 1 ? ' has' : 's have'} more than one well, closer together than the distance below. </>
