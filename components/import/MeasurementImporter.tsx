@@ -111,10 +111,13 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
   const [rawUSGSMeasurements, setRawUSGSMeasurements] = useState<USGSMeasurement[]>([]);
 
   // Phase 3: smart well discovery + column detection
-  // Does the CSV carry per-row well names or coordinates? Set from the
-  // detected columns on upload (and on with no wells yet, to bootstrap
-  // them); the column box has a checkbox to change it.
+  // Does the file give well locations as well as measurements, so that new
+  // wells can be made from it? A first guess is set on upload (on with no wells
+  // yet, or with latitude and longitude columns); the Columns box has a
+  // checkbox to change it.
   const [hasWellColumns, setHasWellColumns] = useState(existingWellCount === 0);
+  // Without locations, the one column that says which well a row is for
+  const [matchBy, setMatchBy] = useState<'id' | 'name'>('id');
   // CRS picker (managed via useCrsPicker; see below where the hook is called)
   const [existingWellsFull, setExistingWellsFull] = useState<ExistingWell[]>([]);
   const [aquifersGeojson, setAquifersGeojson] = useState<any>(null);
@@ -277,23 +280,33 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
 
   const hasExistingData = selectedTypes.some(code => (existingCounts[code] || 0) > 0);
 
-  // Well ID is required for the legacy strict-matching case. When the
-  // toggle "file includes well locations" is on, we run the smart-matching
-  // pipeline and at least one of {well_id, well_name, lat+long} suffices.
-  const wellIdRequired = dataSource !== 'upload' || (existingWellCount > 0 && !hasWellColumns);
-  const smartFields = dataSource === 'upload' && hasWellColumns
+  // Names match nothing when the region's wells have none
+  const regionHasNames = existingWellsFull.some(w => w.well_name.trim() !== '');
+  const byName = dataSource === 'upload' && !hasWellColumns && matchBy === 'name' && regionHasNames;
+  // The columns in use for finding a row's well. A column can be guessed and
+  // then not be on show, and must not take part then.
+  const wellCols = useMemo<Record<string, string | undefined>>(() => {
+    const m = file?.mapping ?? {};
+    if (dataSource !== 'upload' || hasWellColumns) {
+      return { well_id: m['well_id'], well_name: m['well_name'], lat: m['lat'], long: m['long'], well_depth: m['well_depth'] };
+    }
+    return byName ? { well_name: m['well_name'] } : { well_id: m['well_id'] };
+  }, [file?.mapping, dataSource, hasWellColumns, byName]);
+  const wellFields = hasWellColumns
     ? [
+        { key: 'well_id', label: 'Well ID', required: false },
         { key: 'well_name', label: 'Well Name', required: false },
-        { key: 'lat', label: 'Latitude', required: false },
-        { key: 'long', label: 'Longitude', required: false },
+        { key: 'lat', label: 'Latitude', required: true },
+        { key: 'long', label: 'Longitude', required: true },
         { key: 'well_depth', label: 'Well depth', required: false },
       ]
-    : [];
+    : byName
+      ? [{ key: 'well_name', label: 'Well Name', required: true }]
+      : [{ key: 'well_id', label: 'Well ID', required: true }];
   // Structural fields only — no Value field. Data columns (including WTE)
   // are handled by the detection panel below the file chooser.
   const fieldDefs = [
-    { key: 'well_id', label: 'Well ID', required: wellIdRequired },
-    ...smartFields,
+    ...wellFields,
     { key: 'date', label: 'Date', required: true },
     ...(!singleUnit && aquiferAssignment === 'csv-field'
       ? [{ key: 'aquifer_id', label: 'Aquifer ID', required: false }] : []),
@@ -309,8 +322,9 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
       setMatchSummary(null);
       setHasWellColumns(
         existingWellCount === 0 ||
-        !!uploaded.mapping['well_name'] || (!!uploaded.mapping['lat'] && !!uploaded.mapping['long'])
+        (!!uploaded.mapping['lat'] && !!uploaded.mapping['long'])
       );
+      setMatchBy(!uploaded.mapping['well_id'] && uploaded.mapping['well_name'] ? 'name' : 'id');
 
       if (uploaded.mapping['date'] && Array.isArray(uploaded.data)) {
         const detected = detectDateFormat(uploaded.data as Record<string, string>[], uploaded.mapping['date']);
@@ -883,8 +897,8 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
   // reference so the hook's preview only refreshes when the CSV changes.
   const crsSamples = useMemo<SampleCoord[]>(() => {
     if (!file) return [];
-    const latCol = file.mapping['lat'];
-    const longCol = file.mapping['long'];
+    const latCol = wellCols.lat;
+    const longCol = wellCols.long;
     if (!latCol || !longCol) return [];
     const out: SampleCoord[] = [];
     for (const r of file.data as Record<string, string>[]) {
@@ -894,7 +908,7 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
       if (out.length >= 5) break;
     }
     return out;
-  }, [file?.mapping, file?.data]);
+  }, [wellCols, file?.data]);
 
   const crs = useCrsPicker({
     regionBounds,
@@ -932,10 +946,7 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
   const buildSourceWells = () => {
     if (!file) return [];
     const rows = file.data as Record<string, string>[];
-    const wellIdCol = file.mapping['well_id'];
-    const wellNameCol = file.mapping['well_name'];
-    const latCol = file.mapping['lat'];
-    const longCol = file.mapping['long'];
+    const { well_id: wellIdCol, well_name: wellNameCol, lat: latCol, long: longCol } = wellCols;
     const seen = new Map<string, { sourceIndex: number; wellId?: string; wellName?: string; lat?: number; lng?: number }>();
     rows.forEach((r, i) => {
       const wellId = wellIdCol ? (r[wellIdCol] || '').trim() : '';
@@ -971,25 +982,23 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
 
   // Reset match results whenever the identity columns change so stale
   // matches from a previous mapping aren't reused.
-  const identitySignature = `${file?.mapping['well_id'] || ''}|${file?.mapping['well_name'] || ''}|${file?.mapping['lat'] || ''}|${file?.mapping['long'] || ''}`;
+  const identitySignature = `${wellCols.well_id || ''}|${wellCols.well_name || ''}|${wellCols.lat || ''}|${wellCols.long || ''}`;
   useEffect(() => {
     setMatchResults(null);
     setMatchSummary(null);
   }, [identitySignature]);
 
-  // Auto-run matching once the user has mapped at least one smart column
-  // and confirmed the file. Without this, the save flow would silently
-  // drop every row because it depends on the match results to resolve
-  // row identities (well_id / name / coords → existing or new well).
+  // Auto-run matching once the columns it needs are chosen. Without this, the
+  // save flow would silently drop every row because it depends on the match
+  // results to resolve row identities (name / coords → existing or new well).
+  // Matching by ID alone needs none: the save goes by the IDs.
+  const matchReady = !!file && (byName ? !!wellCols.well_name : !!(wellCols.lat && wellCols.long));
   useEffect(() => {
-    if (!file || !hasWellColumns || showMapper) return;
+    if (!matchReady || showMapper) return;
     if (isMatching || matchResults) return;
-    // At least one identity column must be mapped
-    const hasSmart = !!(file.mapping['lat'] || file.mapping['long'] || file.mapping['well_name']);
-    if (!hasSmart) return;
     runWellMatching();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [file, hasWellColumns, showMapper, matchResults, isMatching, existingWellsFull.length]);
+  }, [file, matchReady, identitySignature, showMapper, matchResults, isMatching, existingWellsFull.length]);
 
   // Toggle rejection of a single proximity match (user wants it treated as new)
   const toggleRejectMatch = (sourceIndex: number) => {
@@ -1062,10 +1071,7 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
     setError('');
     try {
       const allRows = file.data as Record<string, string>[];
-      const wellIdCol = file.mapping['well_id'];
-      const wellNameCol = file.mapping['well_name'];
-      const latCol = file.mapping['lat'];
-      const longCol = file.mapping['long'];
+      const { well_id: wellIdCol, well_name: wellNameCol, lat: latCol, long: longCol } = wellCols;
       const dateCol = file.mapping['date'];
 
       // --- Well resolution: build a per-row wellId that accounts for match
@@ -1084,7 +1090,7 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
       };
 
       // A new well's depth: the first row of that well with one
-      const depthCol = hasWellColumns ? file.mapping['well_depth'] : undefined;
+      const depthCol = wellCols.well_depth;
       const depthByKey = new Map<string, string>();
       if (depthCol) {
         for (const r of file.data as Record<string, string>[]) {
@@ -1491,11 +1497,16 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
   const unmatchedInfo = useMemo(() => {
     if (!file) return null;
     const rows = file.data as Record<string, string>[];
-    const wellIdCol = file.mapping['well_id'];
+    const wellIdCol = byName ? wellCols.well_name : wellCols.well_id;
     if (!wellIdCol || rows.length === 0) return null;
+    if (byName && !matchResults) return null;
 
-    const knownWellIds = new Set(Object.keys(wellAquiferMap));
-    if (knownWellIds.size === 0) return null;
+    // By name, the names that matched a well; otherwise the region's well IDs
+    const knownWellIds = new Set(byName
+      ? matchResults!.filter(r => r.resolvedWellId).map(r => r.sourceRow.wellName || '')
+      : Object.keys(wellAquiferMap));
+    // With no wells yet, the file's locations make them
+    if (!byName && knownWellIds.size === 0 && (dataSource !== 'upload' || hasWellColumns)) return null;
 
     // If matching ran, consider wells resolved via match results (existing + new) as "known"
     const resolvedFromMatch = new Set<string>();
@@ -1512,7 +1523,7 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
     let matchedCount = 0;
 
     for (const row of rows) {
-      const wellId = row[wellIdCol];
+      const wellId = (row[wellIdCol] || '').trim();
       if (!wellId) continue;
       if (knownWellIds.has(wellId) || resolvedFromMatch.has(wellId)) {
         matchedCount++;
@@ -1529,9 +1540,7 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
       unmatchedCount,
       matchedCount,
     };
-  }, [file, wellAquiferMap, matchResults]);
-
-  const hasSmartColumns = !!(file && (file.mapping['lat'] || file.mapping['long'] || file.mapping['well_name']));
+  }, [file, wellAquiferMap, matchResults, wellCols, byName, dataSource, hasWellColumns]);
 
   // Pre-save duplicate detection: scan the loaded CSV for rows that share
   // the same well identity + date. Shown as an info banner with the strategy
@@ -1540,8 +1549,7 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
     if (!file || dataSource !== 'upload') return null;
     const rows = file.data as Record<string, string>[];
     const dateCol = file.mapping['date'];
-    const wellIdCol = file.mapping['well_id'];
-    const wellNameCol = file.mapping['well_name'];
+    const { well_id: wellIdCol, well_name: wellNameCol } = wellCols;
     if (!dateCol) return null;
     // Use the same identity key as doSave so the counts match reality
     const counts = new Map<string, number>();
@@ -1568,7 +1576,7 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
     }
     if (duplicateGroups === 0) return null;
     return { duplicateGroups, extraRows };
-  }, [file, dataSource, dateFormat]);
+  }, [file, dataSource, dateFormat, wellCols]);
   // Dates in the file that the chosen format can't read: their rows are
   // skipped at save, so say so while the format can still be changed
   const unreadDates = useMemo(() => {
@@ -1586,21 +1594,20 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
     return count > 0 ? { count, examples } : null;
   }, [file, dataSource, dateFormat]);
   const hasMatchResults = !!matchResults && matchResults.length > 0;
-  const isBootstrap = existingWellCount === 0;
 
-  // Row identity: legacy flow needs a well_id column; smart flow accepts
-  // any of well_id / well_name / (lat + long).
-  const hasRowIdentity = !!file && (
-    !!file.mapping['well_id'] ||
-    (hasWellColumns && (!!file.mapping['well_name'] || (!!file.mapping['lat'] && !!file.mapping['long'])))
-  );
+  // The columns that find each row's well: the locations when the file gives
+  // them, and otherwise the well ID or name
+  const hasRowIdentity = dataSource === 'upload' && hasWellColumns
+    ? !!(wellCols.lat && wellCols.long)
+    : !!(byName ? wellCols.well_name : wellCols.well_id);
 
   const isReady = file && file.mapping['date'] &&
-    (hasRowIdentity || hasMatchResults || isBootstrap) &&
+    hasRowIdentity &&
+    (!matchReady || hasMatchResults) &&
     selectedTypes.length > 0 &&
     selectedTypes.every(code => typeColumnMapping[code]) &&
     (singleUnit || aquiferAssignment !== 'single' || selectedAquiferId) &&
-    (!unmatchedInfo || unmatchedInfo.matchedCount > 0 || hasMatchResults) &&
+    (!unmatchedInfo || unmatchedInfo.matchedCount > 0 || (hasMatchResults && !byName)) &&
     !hasMappingErrors && !measRefused;
 
   // Post-save summary panel — rendered instead of the form once the save
@@ -2091,13 +2098,19 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
                 onChange={e => { setHasWellColumns(e.target.checked); setMatchResults(null); setMatchSummary(null); }}
                 className="mt-0.5 text-blue-600 rounded"
               />
-              <span className="text-xs text-slate-600">
-                <span className="font-medium text-slate-700">The file has well names or coordinates.</span>{' '}
-                {hasWellColumns
-                  ? 'The app uses them to find each well in the region, and adds a new well where the coordinates match none. Uncheck this if the file has only well IDs.'
-                  : 'Leave this unchecked if the file has only well IDs. Those wells must already be in the region.'}
-              </span>
+              <span className="text-sm text-slate-700">File includes both well locations and measurements</span>
             </label>
+            {!hasWellColumns && regionHasNames && (
+              <div className="flex items-center gap-4 mb-3 text-sm text-slate-700">
+                <span className="font-medium">Match wells by:</span>
+                {(['id', 'name'] as const).map(m => (
+                  <label key={m} className="flex items-center gap-1.5 cursor-pointer">
+                    <input type="radio" name="match-by" checked={matchBy === m} onChange={() => setMatchBy(m)} className="text-blue-600" />
+                    {m === 'id' ? 'ID' : 'Name'}
+                  </label>
+                ))}
+              </div>
+            )}
             <div className="space-y-3">
               {fieldDefs.map(col => (
                 <div key={col.key} className="flex items-center space-x-3">
@@ -2147,7 +2160,7 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
         )}
 
         {/* Smart well matching panel — only when lat/lng are mapped */}
-        {file && (dataSource === 'upload' || dataSource === 'wqp') && hasSmartColumns && (
+        {file && (dataSource === 'upload' || dataSource === 'wqp') && !!(wellCols.lat && wellCols.long) && (
           <div className="mb-4 p-4 bg-sky-50 border border-sky-200 rounded-lg">
             <div className="flex items-center gap-2 mb-2">
               <MapPin size={14} className="text-sky-600" />
@@ -2398,7 +2411,7 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
                     {unmatchedInfo.unmatchedCount} measurement{unmatchedInfo.unmatchedCount !== 1 ? 's' : ''} from {unmatchedInfo.unmatchedWellIds.length} well{unmatchedInfo.unmatchedWellIds.length !== 1 ? 's' : ''} not found in wells.csv
                   </p>
                   <p className="text-xs text-amber-700 mt-1">
-                    Unmatched well IDs: {unmatchedInfo.unmatchedWellIds.slice(0, 5).join(', ')}
+                    Unmatched well {byName ? 'names' : 'IDs'}: {unmatchedInfo.unmatchedWellIds.slice(0, 5).join(', ')}
                     {unmatchedInfo.unmatchedWellIds.length > 5 && ` and ${unmatchedInfo.unmatchedWellIds.length - 5} more`}
                   </p>
                   {unmatchedInfo.matchedCount > 0 ? (
