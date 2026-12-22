@@ -53,6 +53,7 @@
 
 ## Private companion repo
 - Plans, strategy notes and development data go in `../aquiferx_private` (geoglows/aquiferx_private), not here. The release plan is `../aquiferx_private/plans/plan_release_v1.md`
+- To continue the work on another computer, read `../aquiferx_private/handoff/HANDOFF.md` at the start of a session and do its setup if this computer isn't set up yet
 
 ## Commands
 - `npm run dev` — rebuild the sample index, start dev server on port 3000
