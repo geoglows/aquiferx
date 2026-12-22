@@ -2093,8 +2093,9 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
               />
               <span className="text-xs text-slate-600">
                 <span className="font-medium text-slate-700">The file has well names or coordinates.</span>{' '}
-                Rows are matched to wells by ID, name or location, and new wells are made for coordinates that
-                match none. {hasWellColumns ? 'Turn off if the file only has well IDs.' : 'Turn on to choose those columns below.'}
+                {hasWellColumns
+                  ? 'The app uses them to find each well in the region, and adds a new well where the coordinates match none. Uncheck this if the file has only well IDs.'
+                  : 'Leave this unchecked if the file has only well IDs. Those wells must already be in the region.'}
               </span>
             </label>
             <div className="space-y-3">
