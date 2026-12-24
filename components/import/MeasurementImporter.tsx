@@ -2,7 +2,7 @@ import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { X, CheckCircle2, Loader2, AlertTriangle, Download, Upload, Calendar, MapPin, Wand2, BookOpen, FlaskConical } from 'lucide-react';
 import { processUploadedFile, UploadedFile, saveFiles, SaveFileEntry, parseDate, detectDateFormat, parseCSV, toCsv, downloadCsv, WELLS_CSV_HEADERS, isInUS, assignWellToAquifer, aquifersContaining, DATE_FORMATS, cleanDepth } from '../../services/importUtils';
 import { PlacedWell } from '../../services/sharedLocations';
-import { fetchUSGSMeasurements, validateUSGSMeasurements, USGSDataQualityReport, USGSMeasurement, USGSDataSpan, computeDataSpan, filterByDateRange, getUSGSApiKey, setUSGSApiKey } from '../../services/usgsApi';
+import { fetchUSGSMeasurements, validateUSGSMeasurements, USGSDataQualityReport, USGS_REPORT_HEADERS, usgsReportRow, USGSMeasurement, USGSDataSpan, computeDataSpan, filterByDateRange, getUSGSApiKey, setUSGSApiKey } from '../../services/usgsApi';
 import { loadCatalog } from '../../services/catalog';
 import { compareNames } from '../../utils/strings';
 import { hasGse } from '../../utils/geo';
@@ -627,6 +627,9 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
       if (noGseCount > 0) {
         report.dropped.count += noGseCount;
         report.dropped.details.push(`${noGseCount} record(s) from wells without a ground surface elevation (cannot convert depth to water table elevation)`);
+        for (const m of validated) {
+          if (!hasGse(wellGseMap[m.siteId])) report.rows.push(usgsReportRow(m, 'No ground surface elevation'));
+        }
       }
 
       // Surface batches that failed to download — previously these were
@@ -2559,6 +2562,16 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
             )}
             {qualityReport.fixed.count === 0 && qualityReport.dropped.count === 0 && (
               <p className="text-xs text-green-600">All records passed validation.</p>
+            )}
+            {qualityReport.rows.length > 0 && (
+              <button
+                onClick={() => downloadCsv(`usgs-report-${regionId}.csv`, USGS_REPORT_HEADERS, qualityReport.rows)}
+                title="A CSV with a line for each measurement that was dropped or fixed: the reason, well, date, depth and what happened to it"
+                className="mt-3 flex items-center gap-1.5 text-xs font-medium text-blue-600 hover:text-blue-800 hover:underline"
+              >
+                <Download size={13} />
+                Download the details, row by row (CSV)
+              </button>
             )}
           </div>
         )}
