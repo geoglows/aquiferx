@@ -34,6 +34,7 @@ import {
   fetchWqpStations,
   fetchWqpResults,
   dedupWqpResults,
+  WQP_REPORT_HEADERS,
   buildCharacteristicMap,
   WqpQueryParams,
   WqpCounts,
@@ -2498,6 +2499,9 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
             <div className="font-medium text-slate-700 mb-1">WQP cleanup</div>
             <div className="text-slate-600 space-y-0.5">
               <div>{wqpQualityReport.totalRaw.toLocaleString()} raw rows → {wqpQualityReport.kept.toLocaleString()} kept</div>
+              {wqpQualityReport.droppedNonNumeric > 0 && (
+                <div>{wqpQualityReport.droppedNonNumeric.toLocaleString()} dropped — no numeric value (blank, or text such as &lt;0.05)</div>
+              )}
               {wqpQualityReport.droppedFractionMismatch > 0 && (
                 <div>{wqpQualityReport.droppedFractionMismatch.toLocaleString()} dropped — sample fraction didn't match catalog preference</div>
               )}
@@ -2514,6 +2518,16 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
                     {wqpQualityReport.details.map((d, i) => <li key={i}>{d}</li>)}
                   </ul>
                 </details>
+              )}
+              {wqpQualityReport.rows.length > 0 && (
+                <button
+                  onClick={() => downloadCsv(`wqp-report-${regionId}.csv`, WQP_REPORT_HEADERS, wqpQualityReport.rows)}
+                  title="A CSV with a line for each result that was dropped: the reason, well, date, parameter, value, unit and sample fraction"
+                  className="pt-1 flex items-center gap-1.5 font-medium text-blue-600 hover:text-blue-800 hover:underline"
+                >
+                  <Download size={13} />
+                  Download the details, row by row (CSV)
+                </button>
               )}
             </div>
           </div>

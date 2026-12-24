@@ -62,7 +62,10 @@ export interface WqpResult {
   /** WQP `CharacteristicName` (e.g. `Nitrate`). Map to a catalog code
    *  via `buildCharacteristicMap`. */
   characteristicName: string;
+  /** NaN when the portal gives no number, as for a result below the detection limit */
   value: number;
+  /** `ResultMeasureValue` as the portal gives it, or, when it is blank, `ResultDetectionConditionText` (e.g. `Not Detected`) */
+  rawValue: string;
   /** `ResultMeasure/MeasureUnitCode`, e.g. `mg/l`, `ug/l`. */
   unit: string;
   /** `ResultSampleFractionText`, e.g. `Dissolved`, `Total`, or `''`. */
@@ -79,13 +82,30 @@ export interface WqpCounts {
 export interface WqpDataQualityReport {
   totalRaw: number;
   kept: number;
+  /** Results with a blank value, or text such as "<0.05" */
   droppedNonNumeric: number;
   droppedFractionMismatch: number;
   /** Results in a unit that could not be converted to the catalog's */
   droppedUnits: number;
   droppedDuplicates: number;
   details: string[];
+  /** Every result dropped, for the downloadable report (the details list is capped) */
+  rows: WqpReportRow[];
 }
+
+/** One line of the downloadable report: a result that was dropped, as the portal gave it */
+export type WqpReportRow = {
+  issue: string;
+  well_id: string;
+  date: string;
+  parameter: string;
+  value: string;
+  unit: string;
+  sample_fraction: string;
+  result: string;
+};
+
+export const WQP_REPORT_HEADERS = ['issue', 'well_id', 'date', 'parameter', 'value', 'unit', 'sample_fraction', 'result'];
 
 /** Catalog → WQP mapping: characteristicName (lowercased) →
  *  `{ code, preferredFraction }`. Only includes catalog entries that
@@ -294,21 +314,23 @@ export async function fetchWqpResults(params: WqpQueryParams): Promise<WqpResult
   const iUnit = headers.indexOf('ResultMeasure/MeasureUnitCode');
   const iFrac = headers.indexOf('ResultSampleFractionText');
   const iOrg = headers.indexOf('OrganizationFormalName');
+  const iCond = headers.indexOf('ResultDetectionConditionText');
 
   const results: WqpResult[] = [];
   for (const row of rows) {
     const siteId = iSite >= 0 ? row[headers[iSite]] : '';
     const date = iDate >= 0 ? row[headers[iDate]] : '';
     const charName = iChar >= 0 ? row[headers[iChar]] : '';
-    const rawVal = iValue >= 0 ? row[headers[iValue]] : '';
-    if (!siteId || !date || !charName || rawVal === undefined || rawVal === '') continue;
+    const rawVal = iValue >= 0 ? row[headers[iValue]] || '' : '';
+    if (!siteId || !date || !charName) continue;
+    // Blank, or text like "<0.05": kept as NaN, for dedupWqpResults to drop and count
     const value = parseFloat(rawVal);
-    if (isNaN(value)) continue; // censored / non-numeric values like "<0.05" — drop
     results.push({
       siteId,
       date,
       characteristicName: charName,
       value,
+      rawValue: rawVal || (iCond >= 0 ? row[headers[iCond]] || '' : ''),
       unit: iUnit >= 0 ? row[headers[iUnit]] || '' : '',
       sampleFraction: iFrac >= 0 ? row[headers[iFrac]] || '' : '',
       organization: iOrg >= 0 ? row[headers[iOrg]] || '' : '',
@@ -379,6 +401,13 @@ export function dedupWqpResults(
     droppedUnits: 0,
     droppedDuplicates: 0,
     details: [],
+    rows: [],
+  };
+  const drop = (r: WqpResult, issue: string) => {
+    report.rows.push({
+      issue, well_id: r.siteId, date: r.date, parameter: r.characteristicName,
+      value: r.rawValue, unit: r.unit, sample_fraction: r.sampleFraction, result: 'dropped',
+    });
   };
   // Counted per parameter and unit, for the details list
   const unitDrops = new Map<string, number>();
@@ -394,6 +423,13 @@ export function dedupWqpResults(
     if (!entry) {
       report.droppedFractionMismatch++;
       addDetail(report.details, `No catalog entry for "${r.characteristicName}"`);
+      drop(r, 'Not in the catalog');
+      continue;
+    }
+
+    if (Number.isNaN(r.value)) {
+      report.droppedNonNumeric++;
+      drop(r, 'No numeric value');
       continue;
     }
 
@@ -404,6 +440,7 @@ export function dedupWqpResults(
       const got = fractionKind(r.sampleFraction);
       if (!want || got !== want) {
         report.droppedFractionMismatch++;
+        drop(r, 'Sample fraction');
         continue;
       }
     }
@@ -412,6 +449,7 @@ export function dedupWqpResults(
     const convert = wqpUnitConverter(entry.code, r.unit, entry.unit);
     if (!convert) {
       report.droppedUnits++;
+      drop(r, 'Unit not converted');
       const k = `${entry.code}|${r.unit || '(none)'}|${entry.unit}`;
       unitDrops.set(k, (unitDrops.get(k) || 0) + 1);
       continue;
@@ -425,6 +463,7 @@ export function dedupWqpResults(
     const key = `${r.siteId}|${r.date}|${entry.code}`;
     if (seen.has(key)) {
       report.droppedDuplicates++;
+      drop(r, 'Same well, date and parameter');
       continue;
     }
     seen.add(key);
