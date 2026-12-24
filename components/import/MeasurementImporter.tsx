@@ -625,6 +625,7 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
       const measurements = validated.filter(m => hasGse(wellGseMap[m.siteId]));
       const noGseCount = validated.length - measurements.length;
       if (noGseCount > 0) {
+        report.kept -= noGseCount;
         report.dropped.count += noGseCount;
         report.dropped.details.push(`${noGseCount} record(s) from wells without a ground surface elevation (cannot convert depth to water table elevation)`);
         for (const m of validated) {
