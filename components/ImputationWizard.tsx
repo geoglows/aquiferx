@@ -79,8 +79,6 @@ const ImputationWizard: React.FC<ImputationWizardProps> = ({
     return out;
   }, [wteMeasurements]);
 
-  const usableWellCount = useMemo(() => [...readingTimes.values()].filter(l => l.length >= 2).length, [readingTimes]);
-
   // The wells the run fills (the pipeline applies the same rule)
   const qualifiedIds = useMemo(() => {
     const ids = new Set<string>();
@@ -231,7 +229,7 @@ const ImputationWizard: React.FC<ImputationWizardProps> = ({
               {wteMeasurements.length > 0 && (
                 <div>
                   <h3 className="text-sm font-semibold text-slate-700 mb-1">
-                    Water levels: {qualifiedIds.size} wells to fill (of {usableWellCount} with 2 or more readings)
+                    Water levels: filling {qualifiedIds.size} of the {readingTimes.size} wells with readings
                   </h3>
                   <div className="h-[180px] bg-slate-50 rounded-lg border border-slate-200">
                     <PchipPreviewCanvas wells={wells} wteMeasurements={wteMeasurements} highlightIds={qualifiedIds} />

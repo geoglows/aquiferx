@@ -133,9 +133,6 @@ const SpatialAnalysisDialog: React.FC<SpatialAnalysisDialogProps> = ({
     return out;
   }, [wteMeasurements]);
 
-  // Wells with at least 2 readings (drawn on the preview)
-  const usableWellCount = useMemo(() => [...readings.values()].filter(l => l.length >= 2).length, [readings]);
-
   // The wells that go on a map of measurements: at least minObs readings over at least minSpanYears, as the pipeline counts them
   const qualifiedIds = useMemo(() => {
     const ids = new Set<string>();
@@ -551,7 +548,7 @@ const SpatialAnalysisDialog: React.FC<SpatialAnalysisDialogProps> = ({
               {wteMeasurements.length > 0 && (
                 <div>
                   <h3 className="text-sm font-semibold text-slate-700 mb-1">
-                    {dataType.name}: {mapIds.size} wells on the maps (of {usableWellCount} with 2 or more readings)
+                    {dataType.name}: using {mapIds.size} of the {readings.size} wells with readings
                   </h3>
                   <div className="h-[180px] bg-slate-50 rounded-lg border border-slate-200">
                     <PchipPreviewCanvas
@@ -586,7 +583,7 @@ const SpatialAnalysisDialog: React.FC<SpatialAnalysisDialogProps> = ({
                             return (
                               <div className="bg-white rounded shadow-md px-2 py-1 text-[10px] border border-slate-200">
                                 <div className="text-slate-700 font-medium">{d?.label}</div>
-                                <div className="text-emerald-700">{d?.onMap} wells on the maps</div>
+                                <div className="text-emerald-700">{d?.onMap} wells used</div>
                                 <div className="text-slate-500">{d?.other} other wells</div>
                               </div>
                             );
