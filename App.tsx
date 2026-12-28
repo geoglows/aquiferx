@@ -1874,9 +1874,11 @@ const App: React.FC = () => {
                     ) : effectiveTab === 'rasterStats' && rasterResult?.stats ? (
                       <RasterFrame>{frame => (
                         <RasterStatsChart
+                          key={rasterResult.dataType === 'wte' ? 'levels' : 'quality'}
                           stats={rasterResult.stats!}
                           dataTypeName={activeDataType.name}
                           dataTypeUnit={activeDataType.unit}
+                          isWaterLevel={rasterResult.dataType === 'wte'}
                           referenceDate={frame?.dateTs}
                         />
                       )}</RasterFrame>

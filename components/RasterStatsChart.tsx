@@ -11,15 +11,18 @@ interface RasterStatsChartProps {
   stats: RasterFrameStats[];
   dataTypeName: string;
   dataTypeUnit: string;
+  isWaterLevel: boolean;      // sets what shows to start with; give the chart a new key when it changes
   referenceDate?: number;
 }
 
 const RasterStatsChart: React.FC<RasterStatsChartProps> = ({
-  stats, dataTypeName, dataTypeUnit, referenceDate
+  stats, dataTypeName, dataTypeUnit, isWaterLevel, referenceDate
 }) => {
-  const [showStd, setShowStd] = useState(true);
-  const [showMedian, setShowMedian] = useState(false);
-  const [showIqr, setShowIqr] = useState(false);
+  // Concentrations are skewed: a few high wells make a standard deviation band that goes below zero, so water
+  // quality starts with the median and the middle half of the wells
+  const [showStd, setShowStd] = useState(isWaterLevel);
+  const [showMedian, setShowMedian] = useState(!isWaterLevel);
+  const [showIqr, setShowIqr] = useState(!isWaterLevel);
   const [showMinMax, setShowMinMax] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const settingsRef = useRef<HTMLDivElement>(null);
