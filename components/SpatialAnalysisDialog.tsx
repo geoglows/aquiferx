@@ -75,7 +75,7 @@ const SpatialAnalysisDialog: React.FC<SpatialAnalysisDialogProps> = ({
   const [rangeValue, setRangeValue] = useState<number>(33);
   const [idwExponent, setIdwExponent] = useState(2);
   const [nodalFunction, setNodalFunction] = useState<IdwNodalFunction>('classic');
-  const [neighborMode, setNeighborMode] = useState<IdwNeighborMode>('all');
+  const [neighborMode, setNeighborMode] = useState<IdwNeighborMode>('nearest');
   const [neighborCount, setNeighborCount] = useState(12);
 
   // --- General options (Step 2) ---
