@@ -15,6 +15,18 @@ interface RasterStatsChartProps {
   referenceDate?: number;
 }
 
+// One entry of the legend: a sample of the line or the band, and its name
+const LegendItem: React.FC<{ name: string; color: string; band?: number; dash?: string; width?: number }> = ({ name, color, band, dash, width = 2 }) => (
+  <span className="flex items-center gap-1.5 whitespace-nowrap">
+    <svg width={20} height={10} aria-hidden="true">
+      {band !== undefined
+        ? <rect width={20} height={10} rx={2} fill={color} fillOpacity={band} />
+        : <line x1={0} y1={5} x2={20} y2={5} stroke={color} strokeWidth={width} strokeDasharray={dash} />}
+    </svg>
+    {name}
+  </span>
+);
+
 const RasterStatsChart: React.FC<RasterStatsChartProps> = ({
   stats, dataTypeName, dataTypeUnit, isWaterLevel, referenceDate
 }) => {
@@ -85,7 +97,16 @@ const RasterStatsChart: React.FC<RasterStatsChartProps> = ({
   if (chartData.length === 0) return <div className="text-sm text-[var(--text-faint)] p-4">No statistics available.</div>;
 
   return (
-    <div className="w-full h-full relative">
+    <div className="w-full h-full relative flex flex-col">
+      {/* What is showing now, beside the settings button. The bands' opacities are a little above the chart's, to read at this size */}
+      <div className="flex flex-wrap gap-x-4 gap-y-1 pl-3 pr-8 pt-1 pb-2 text-[11px] text-[var(--text-dim)]">
+        <LegendItem name="Mean" color="#60a5fa" />
+        {showStd && <LegendItem name="Mean ± standard deviation" color="#93c5fd" band={0.5} />}
+        {showMedian && <LegendItem name="Median" color="#c084fc" dash="4 2" width={1.5} />}
+        {showIqr && <LegendItem name="25th to 75th percentile" color="#5eead4" band={0.45} />}
+        {showMinMax && <LegendItem name="Lowest to highest" color="#fdba74" band={0.35} />}
+        {referenceDate && <LegendItem name="Date of the map" color="#f87171" dash="4 3" width={1.5} />}
+      </div>
       <div className="absolute top-0 right-0 z-10" ref={settingsRef}>
         <button
           onClick={() => setSettingsOpen(p => !p)}
@@ -115,6 +136,7 @@ const RasterStatsChart: React.FC<RasterStatsChartProps> = ({
           </div>
         )}
       </div>
+      <div className="flex-1 min-h-0">
       <ResponsiveContainer width="100%" height="100%" onResize={(_, h) => setChartH(h)}>
         <ComposedChart data={chartData} margin={{ top: 5, right: 20, left: 10, bottom: 5 }}>
           <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--chart-grid)" />
@@ -164,6 +186,7 @@ const RasterStatsChart: React.FC<RasterStatsChartProps> = ({
           )}
         </ComposedChart>
       </ResponsiveContainer>
+      </div>
     </div>
   );
 };
