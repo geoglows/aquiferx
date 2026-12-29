@@ -17,6 +17,7 @@ import ImportDataHub from './components/import/ImportDataHub';
 import DataEditor from './components/DataEditor';
 import { isoDate, dateTime } from './utils/dates';
 import SpatialAnalysisDialog from './components/SpatialAnalysisDialog';
+import StorageCoeffInput from './components/StorageCoeffInput';
 import ImputationWizard from './components/ImputationWizard';
 import ModelTimeSeries from './components/ModelTimeSeries';
 import RasterInfoDialog from './components/RasterInfoDialog';
@@ -24,7 +25,7 @@ import ModelInfoDialog from './components/ModelInfoDialog';
 import RasterOverlay from './components/RasterOverlay';
 import CrossSectionChart from './components/CrossSectionChart';
 import { fetchGseBatch } from './services/gseLookup';
-import { computeStorageChange } from './utils/storageVolume';
+import { computeStorageChange, formatVolume, volumeForCsv } from './utils/storageVolume';
 import { niceAxis, stepsForHeight, yearTicks } from './utils/chartAxes';
 import RasterStatsChart from './components/RasterStatsChart';
 import {
@@ -1733,18 +1734,7 @@ const App: React.FC = () => {
                               disabled={storageCoeff <= 0.01}
                               className="w-5 h-5 flex items-center justify-center rounded font-bold text-xs bg-[var(--surface2)] text-[var(--text-dim)] hover:bg-[var(--border)] disabled:opacity-30 disabled:cursor-not-allowed"
                             >&minus;</button>
-                            <input
-                              type="number"
-                              value={storageCoeff}
-                              min={0.01}
-                              max={1}
-                              step={0.05}
-                              onChange={e => {
-                                const v = parseFloat(e.target.value);
-                                if (!isNaN(v) && v >= 0.01 && v <= 1) setStorageCoeff(+(v.toFixed(2)));
-                              }}
-                              className="rfs-field w-14 px-1 py-0.5 text-xs text-center"
-                            />
+                            <StorageCoeffInput value={storageCoeff} onChange={setStorageCoeff} />
                             <button
                               onClick={() => setStorageCoeff(Math.min(1, +(storageCoeff + 0.05).toFixed(2)))}
                               disabled={storageCoeff >= 1}
@@ -1775,7 +1765,7 @@ const App: React.FC = () => {
                                 const date = new Date(row.date).toISOString().slice(0, 10);
                                 const vals = allRasterResults.map((_, i) => {
                                   const v = row[`value_${i}`];
-                                  return v !== undefined ? (v as number).toFixed(2) : '';
+                                  return v !== undefined ? volumeForCsv(v as number) : '';
                                 });
                                 return [date, ...vals];
                               });
@@ -1906,7 +1896,7 @@ const App: React.FC = () => {
                           <YAxis stroke="var(--chart-axis)" fontSize={10}
                             domain={storageAxis?.domain}
                             ticks={storageAxis?.ticks}
-                            tickFormatter={(v: number) => v.toLocaleString(undefined, { notation: 'compact', maximumFractionDigits: 1 })}
+                            tickFormatter={(v: number) => v.toLocaleString(undefined, { notation: 'compact', ...(Math.abs(v) < 10 ? { maximumSignificantDigits: 3 } : { maximumFractionDigits: 1 }) })}
                             label={allRasterResults.length === 1 ? { value: storageVolumeUnit, angle: -90, position: 'insideLeft', style: { textAnchor: 'middle', fill: 'var(--chart-text)', fontSize: 10 } } : undefined}
                           />
                           <Tooltip
@@ -1929,7 +1919,7 @@ const App: React.FC = () => {
                                         )}
                                         <span className="text-[var(--text)] font-medium">
                                           {allRasterResults.length > 1 ? `${result.title}: ` : ''}
-                                          {(p.value as number)?.toLocaleString(undefined, { maximumFractionDigits: 1 })} {storageVolumeUnit}
+                                          {formatVolume(p.value as number)} {storageVolumeUnit}
                                         </span>
                                       </div>
                                     );
