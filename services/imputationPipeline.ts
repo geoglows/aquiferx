@@ -212,7 +212,7 @@ export async function assembleModel(
     } else {
       const reason = row < 0 ? `fewer than ${MIN_MATRIX_MONTHS} months with readings`
         : nMeasured < MIN_MEAS ? `fewer than ${MIN_MEAS} months with readings`
-        : 'no nearby wells whose readings track it';
+        : 'no other wells in the aquifer whose readings track it';
       metrics = { filled: 'simple', reason };
     }
 

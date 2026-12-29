@@ -300,10 +300,11 @@ const ImputationWizard: React.FC<ImputationWizardProps> = ({
                 <div className="text-xs text-blue-700 space-y-1">
                   <p>
                     Every month {span ? `from ${span.from} to ${span.to}` : ''} is filled. PCHIP fills gaps under 6 months. MC+LNN fills
-                    longer gaps and the years before and after each record, from nearby wells whose readings track the well.
+                    longer gaps and the years before and after each record, from other wells in the aquifer whose readings
+                    track the well.
                   </p>
                   <p>
-                    A well with fewer than 12 months of readings, or with no such nearby wells, gets PCHIP across all its gaps, and its
+                    A well with fewer than 12 months of readings, or with no such wells, gets PCHIP across all its gaps, and its
                     first and last readings are held before and after its record.
                   </p>
                 </div>
