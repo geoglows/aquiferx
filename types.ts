@@ -292,8 +292,8 @@ export interface ImputationWellMetrics {
 
 /**
  * One well's monthly series from `start` (YYYY-MM-01), one entry per month: the filled value, how it was filled (`source`,
- * one letter per month: p PCHIP between readings, m MC+LNN, h the first or last reading held), and MC+LNN's own estimate
- * (`model`, null where it has none; absent when MC+LNN could not fill the well).
+ * one letter per month: p PCHIP between readings, m MC+LNN, h a level held), and MC+LNN's own estimate
+ * (`model`, null where it isn't used beyond the record; absent when MC+LNN could not fill the well).
  */
 export interface ImputationWellSeries {
   start: string;

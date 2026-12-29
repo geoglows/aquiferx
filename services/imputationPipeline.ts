@@ -1,7 +1,8 @@
-// Impute Gaps: fill each well's water levels month by month (decisions 88a, 91a, 92b, 99a, 100a, 101b).
+// Impute Gaps: fill each well's water levels month by month (decisions 88a, 91a, 92b, 99a, 100a, 101b, 187a, 188a).
 //   inside a well's record   PCHIP across gaps under 6 months; MC+LNN across longer ones, where it can fill the well
-//   before / after it        MC+LNN where it can (wells with under 60 measured months: at most 12 months out), else the
-//                            first / last reading held; in all, at most holdYears beyond the record
+//   before / after it        the mean of MC+LNN's estimate and the first / last reading, in months when enough neighbours have
+//                            data; in other months the last such level is held (the reading itself if there is none). At most
+//                            holdYears beyond the record
 // Wells MC+LNN cannot fill (under 12 measured months, or no correlated neighbours) get PCHIP and the held readings only.
 //
 // The work is split in three: planImputation (the monthly matrix and one task per well, plus one per check),
@@ -15,7 +16,7 @@ import {
 import { interpolatePCHIP } from '../utils/interpolation';
 import { slugify } from '../utils/strings';
 import { checkWindow, summarizeChecks, CHECK_MIN_AFTER, CHECK_MIN_BEFORE, CHECK_MIN_SCORED } from '../utils/imputationSeries';
-import { Basin, fillTarget, prepareBasin, MIN_EXTRAP_OBS, MIN_MATRIX_MONTHS, MIN_MEAS, SPARSE_EXTRAP } from './mclnn/core';
+import { Basin, fillTarget, prepareBasin, MIN_MATRIX_MONTHS, MIN_MEAS } from './mclnn/core';
 import { PipelineCancelledError } from './pipelineCancel';
 
 export interface ImputationPipelineInput {
@@ -42,7 +43,9 @@ interface TargetPlan {
 
 /** One MC+LNN fill: matrix row `row` with the months `hidden` left out (a check), or none (the well's fill) */
 export interface FillTask { id: string; row: number; hidden: number[] }
-export interface FillResult { inside: Float64Array; insideTest: Float64Array; outside: Float64Array | null; neighbours: number }
+export interface FillResult {
+  inside: Float64Array; insideTest: Float64Array; outside: Float64Array | null; neighboursWithData: Uint8Array; neighbours: number;
+}
 
 export interface ImputationPlan {
   months: string[];          // the model's months, YYYY-MM-01
@@ -146,6 +149,8 @@ export function fillTask(basin: Basin, task: FillTask): FillResult | null {
   return fillTarget(basin, task.row, series);
 }
 
+/** Neighbours that must have data in a month for MC+LNN to be used there beyond a record (all of them, if a well has fewer) */
+const MIN_NEIGHBOURS_WITH_DATA = 5;
 const round = (v: number) => Math.round(v * 1000) / 1000;
 const rmseOf = (e: number[]) => Math.sqrt(e.reduce((a, x) => a + x * x, 0) / e.length);
 
@@ -169,21 +174,31 @@ export async function assembleModel(
     const readMonths = new Set(xs.map(monthOf));
     const fill = row >= 0 ? fills.get(`${well.id}|fill`) ?? null : null;
     const nMeasured = row >= 0 ? raw[row].reduce((a, v) => a + (Number.isNaN(v) ? 0 : 1), 0) : readMonths.size;
-    const reach = nMeasured >= MIN_EXTRAP_OBS ? Infinity : SPARSE_EXTRAP;
 
     const start = Math.max(0, mFirst - holdMonths), end = Math.min(T - 1, mLast + holdMonths);
     const pchipAt = interpolatePCHIP(xs, ys, monthTs.slice(start, end + 1).map(ts => Math.min(Math.max(ts, xs[0]), xs[xs.length - 1])));
+    // The level in each month beyond the record, working outwards from its ends
+    const beyond = new Float64Array(T).fill(NaN), estimated = new Uint8Array(T);
+    for (const [from, step, reading] of [[mFirst - 1, -1, ys[0]], [mLast + 1, 1, ys[ys.length - 1]]]) {
+      let level = reading;
+      for (let m = from; m >= start && m <= end; m += step) {
+        if (fill?.outside && Number.isFinite(fill.outside[m])
+          && fill.neighboursWithData[m] >= Math.min(MIN_NEIGHBOURS_WITH_DATA, fill.neighbours)) {
+          level = (fill.outside[m] + reading) / 2;
+          estimated[m] = 1;
+        }
+        beyond[m] = level;
+      }
+    }
     const values: number[] = [], model: (number | null)[] = [];
     let source = '';
     let k = 0;   // the last reading before the month
     for (let m = start; m <= end; m++) {
       const ts = monthTs[m];
       if (m < mFirst || m > mLast) {
-        const out = m < mFirst ? mFirst - m : m - mLast;
-        const v = fill?.outside && out <= reach ? fill.outside[m] : NaN;
-        model.push(Number.isFinite(v) ? round(v) : null);
-        if (Number.isFinite(v)) { values.push(round(v)); source += 'm'; }
-        else { values.push(round(m < mFirst ? ys[0] : ys[ys.length - 1])); source += 'h'; }
+        model.push(estimated[m] ? round(fill!.outside![m]) : null);
+        values.push(round(beyond[m]));
+        source += estimated[m] ? 'm' : 'h';
         continue;
       }
       const inside = fill ? fill.inside[m] : NaN;

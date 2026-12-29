@@ -1058,7 +1058,7 @@ const App: React.FC = () => {
       if (!series) return;
 
       // One row per month: the filled value, how it was filled, and MC+LNN's own estimate
-      const how: Record<string, string> = { p: 'PCHIP', m: 'MC+LNN', h: 'held reading' };
+      const how: Record<string, string> = { p: 'PCHIP', m: 'MC+LNN', h: 'held level' };
       const y = parseInt(series.start.slice(0, 4)), mo = parseInt(series.start.slice(5, 7)) - 1;
       const headers = 'Date,Value,Filled by,MC+LNN';
       const csvRows = series.values.map((v, k) => {

@@ -20,8 +20,6 @@ export const GAP_SIZE = 24;                      // donor matrix: PCHIP fills ga
 export const PAD_SIZE = 6;                       //   and puts 6-month shoulders on longer ones
 export const MIN_MEAS = 2 * N_XFIT;              // measured months a readout needs
 export const MIN_MATRIX_MONTHS = 10;             // measured months for a well to enter the basin matrix (mc_lnn.cli)
-export const MIN_EXTRAP_OBS = 60;                // wells with fewer measured months are filled at most
-export const SPARSE_EXTRAP = 12;                 //   12 months beyond their record
 export const N_DONORS = 15;                      // neighbours per target
 export const N_ANCHORS = 60;                     // most complete wells completed with them
 const MIN_SHARED = 8;                            // shared measured months for a correlation
@@ -445,6 +443,8 @@ export interface TargetFill {
   insideTest: Float64Array;
   /** Outside the record: neighbours and season (core.extrap_predict) */
   outside: Float64Array | null;
+  /** How many of the neighbours have data in each month (readings, and PCHIP across gaps of up to 24 months) */
+  neighboursWithData: Uint8Array;
   neighbours: number;
 }
 
@@ -477,5 +477,8 @@ export function fillTarget(basin: Basin, i: number, series: Float64Array): Targe
   }
   const inside = climateSeries(Uin, T, dIn, series);
   if (!inside) return null;
-  return { inside: inside.full, insideTest: inside.test, outside: climateSeries(Uout, T, dOut, series)?.full ?? null, neighbours: k };
+  const neighboursWithData = Uint8Array.from({ length: T }, (_, t) => nb.filter(r => !Number.isNaN(basin.Z[r][t])).length);
+  return {
+    inside: inside.full, insideTest: inside.test, outside: climateSeries(Uout, T, dOut, series)?.full ?? null, neighboursWithData, neighbours: k,
+  };
 }

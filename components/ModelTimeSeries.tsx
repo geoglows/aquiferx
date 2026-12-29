@@ -27,7 +27,7 @@ interface ModelTimeSeriesProps {
 const COLORS = { pchip: '#ef4444', mcl: '#3b82f6', held: '#94a3b8', reading: '#22c55e', smooth: '#f97316' };
 const KEY_OF: Record<string, 'pchip' | 'mcl' | 'held'> = { p: 'pchip', m: 'mcl', h: 'held' };
 const NAMES: Record<string, string> = {
-  pchip: 'PCHIP', mcl: 'MC+LNN', held: 'Held reading', measurement: 'Reading', estimate: 'MC+LNN estimate',
+  pchip: 'PCHIP', mcl: 'MC+LNN', held: 'Held level', measurement: 'Reading', estimate: 'MC+LNN estimate',
   curve: 'PCHIP', smooth: 'MAvg', test: 'Test value',
 };
 const MS_PER_YEAR = 365.25 * 864e5;
@@ -253,7 +253,7 @@ const ModelTimeSeries: React.FC<ModelTimeSeriesProps> = ({
                         <svg width="8" height="8"><circle cx="4" cy="4" r="4" fill={COLORS.reading} /></svg>
                       ) : entry.value === NAMES.test ? (
                         <svg width="9" height="9"><circle cx="4.5" cy="4.5" r="3.5" fill="none" stroke={COLORS.mcl} strokeWidth="1.5" /></svg>
-                      ) : entry.value === 'MAvg' || entry.value === 'Held reading' ? (
+                      ) : entry.value === 'MAvg' || entry.value === NAMES.held ? (
                         <svg width="14" height="2"><line x1="0" y1="1" x2="14" y2="1" stroke={entry.color} strokeWidth="2" strokeDasharray="3 2" /></svg>
                       ) : (
                         <svg width="14" height="2"><line x1="0" y1="1" x2="14" y2="1" stroke={entry.color} strokeWidth="2" /></svg>
