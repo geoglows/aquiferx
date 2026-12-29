@@ -700,17 +700,6 @@ const Sidebar: React.FC<SidebarProps> = ({
             )}
           </div>
         )}
-        {/* Hover metadata tooltip */}
-        <div className="absolute left-full ml-2 top-0 hidden group-hover/raster:block z-[60] pointer-events-none">
-          <div className="rfs-tip text-[11px] p-3 min-w-[220px] leading-relaxed">
-            <div className="font-semibold text-[var(--raster)] mb-1.5">{displayTitle}</div>
-            <div><span className="text-[var(--text-faint)]">Dates:</span> {m.params.startDate} &mdash; {m.params.endDate}</div>
-            <div><span className="text-[var(--text-faint)]">Interval:</span> {m.params.interval}</div>
-            <div><span className="text-[var(--text-faint)]">Resolution:</span> {m.params.resolution}</div>
-            <div><span className="text-[var(--text-faint)]">Data Type:</span> {m.dataType.toUpperCase()}</div>
-            <div className="mt-1.5 text-[var(--text-faint)] text-[10px]">Created {new Date(m.createdAt).toLocaleDateString()}</div>
-          </div>
-        </div>
       </div>
     );
   };
@@ -867,21 +856,6 @@ const Sidebar: React.FC<SidebarProps> = ({
             )}
           </div>
         )}
-        {/* Hover metadata tooltip */}
-        <div className="absolute left-full ml-2 top-0 hidden group-hover/model:block z-[60] pointer-events-none">
-          <div className="rfs-tip text-[11px] p-3 min-w-[220px] leading-relaxed">
-            <div className="font-semibold text-[var(--model)] mb-1.5">{m.title}</div>
-            {isCurrentModel(m) ? (
-              <>
-                <div><span className="text-[var(--text-faint)]">Months:</span> {m.params.startDate.slice(0, 7)} &mdash; {m.params.endDate.slice(0, 7)}</div>
-                <div><span className="text-[var(--text-faint)]">Wells filled:</span> {Object.keys(m.wellMetrics).length}, {Object.values(m.wellMetrics).filter(w => w.filled === 'mc-lnn').length} by MC+LNN</div>
-              </>
-            ) : (
-              <div className="text-[var(--text-faint)]">Made by the ELM, an older method. Delete it and run Impute Gaps again.</div>
-            )}
-            <div className="mt-1.5 text-[var(--text-faint)] text-[10px]">Created {new Date(m.createdAt).toLocaleDateString()}</div>
-          </div>
-        </div>
       </div>
     );
   };
