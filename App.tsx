@@ -1878,6 +1878,7 @@ const App: React.FC = () => {
                           profile={crossSectionProfile}
                           frameIdx={crossSectionProfile.frameDates.indexOf(frame?.date || crossSectionProfile.frameDates[0])}
                           lengthUnit={selectedRegion?.lengthUnit || 'ft'}
+                          parameter={rasterResult && rasterResult.dataType !== 'wte' ? { name: activeDataType.name, unit: activeDataType.unit } : undefined}
                           ground={showSectionGround && rasterResult?.dataType === 'wte' && sectionGround?.key === sectionKey ? sectionGround.values : undefined}
                         />
                       )}</RasterFrame>

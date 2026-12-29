@@ -10,11 +10,13 @@ interface CrossSectionChartProps {
   profile: CrossSectionProfile;
   frameIdx: number;
   lengthUnit: 'ft' | 'm';
+  /** The parameter on a water quality map; left out, the line is the water table */
+  parameter?: { name: string; unit: string };
   /** The ground surface at each sample along the line (GSE), when shown */
   ground?: (number | null)[];
 }
 
-const CrossSectionChart: React.FC<CrossSectionChartProps> = ({ profile, frameIdx, lengthUnit, ground }) => {
+const CrossSectionChart: React.FC<CrossSectionChartProps> = ({ profile, frameIdx, lengthUnit, parameter, ground }) => {
   const data = useMemo(() => {
     const values = profile.profiles[frameIdx];
     if (!values) return [];
@@ -39,6 +41,8 @@ const CrossSectionChart: React.FC<CrossSectionChartProps> = ({ profile, frameIdx
     return innerTicks(0, end);
   }, [profile]);
   const fmt = (v: number) => v.toLocaleString(undefined, { maximumFractionDigits: 0 });
+  // A concentration keeps three significant digits when it is small: 0.012 mg/L, 1.25 mg/L, 32.5 mg/L
+  const fmtParameter = (v: number) => v.toLocaleString(undefined, Math.abs(v) < 10 ? { maximumSignificantDigits: 3 } : { maximumFractionDigits: 1 });
 
   return (
     <ResponsiveContainer width="100%" height="100%" onResize={(_, h) => setChartH(h)}>
@@ -60,8 +64,8 @@ const CrossSectionChart: React.FC<CrossSectionChartProps> = ({ profile, frameIdx
           domain={yAxis?.domain}
           ticks={yAxis?.ticks}
           allowDataOverflow
-          tickFormatter={fmt}
-          label={{ value: `Elevation (${unitLabel})`, angle: -90, position: 'insideLeft', style: { textAnchor: 'middle', fill: 'var(--chart-text)', fontSize: 10 } }}
+          tickFormatter={parameter ? fmtParameter : fmt}
+          label={{ value: parameter ? `${parameter.name} (${parameter.unit})` : `Elevation (${unitLabel})`, angle: -90, position: 'insideLeft', style: { textAnchor: 'middle', fill: 'var(--chart-text)', fontSize: 10 } }}
         />
         <Tooltip
           content={({ active, payload }) => {
@@ -72,7 +76,11 @@ const CrossSectionChart: React.FC<CrossSectionChartProps> = ({ profile, frameIdx
               <div className="rfs-tip px-2 py-1.5 text-[10px]">
                 <div className="text-[var(--text-faint)] mb-0.5">{profile.frameDates[frameIdx]}</div>
                 <div className="text-[var(--text-dim)]">Distance: {fmt(p.distance)} {unitLabel}</div>
-                {p.elevation !== null && <div className="text-blue-700 font-medium">Water table: {p.elevation.toFixed(1)} {unitLabel}</div>}
+                {p.elevation !== null && (
+                  <div className="text-blue-700 font-medium">
+                    {parameter ? `${parameter.name}: ${fmtParameter(p.elevation)} ${parameter.unit}` : `Water table: ${p.elevation.toFixed(1)} ${unitLabel}`}
+                  </div>
+                )}
                 {p.ground !== null && <div className="font-medium" style={{ color: GSE_COLOR }}>Ground surface: {p.ground.toFixed(1)} {unitLabel}</div>}
                 {p.elevation !== null && p.ground !== null && (
                   <div className="text-[var(--text-dim)]">Depth to water: {(p.ground - p.elevation).toFixed(1)} {unitLabel}</div>
