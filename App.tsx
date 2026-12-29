@@ -1916,7 +1916,8 @@ const App: React.FC = () => {
                               if (items.length === 0) return null;
                               return (
                                 <div className="rfs-tip px-2 py-1.5 text-[10px]">
-                                  <div className="text-[var(--text-faint)] mb-1">{new Date(label as number).toLocaleDateString()}</div>
+                                  {/* The chart's dates are at midnight UTC */}
+                                  <div className="text-[var(--text-faint)] mb-1">{new Date(label as number).toLocaleDateString(undefined, { timeZone: 'UTC' })}</div>
                                   {items.map((p, i) => {
                                     const resultIdx = parseInt((p.dataKey as string).replace('value_', ''));
                                     const result = allRasterResults[resultIdx];
