@@ -11,7 +11,12 @@ export interface CatalogParameter {
   name: string;
   unit: string;
   group: string;
-  mcl: number | null;
+  /** US EPA drinking water standard, in the parameter's unit */
+  epa: number | null;
+  /** What kind of EPA standard: enforceable maximum contaminant level,
+   *  secondary (taste, odor, staining) or the action level for lead and copper */
+  epaKind?: 'mcl' | 'secondary' | 'action';
+  /** WHO guideline value, in the parameter's unit */
   who: number | null;
   wqp?: {
     characteristicName: string;
@@ -28,7 +33,7 @@ export interface RegionMeta {
   name: string;
   lengthUnit: 'ft' | 'm';
   singleUnit: boolean;
-  /** Non-catalog parameters this region uses (BOD5, etc). Catalog
+  /** Non-catalog parameters this region uses (trichloroethylene, etc). Catalog
    *  parameters appear implicitly when their data file exists. Must not
    *  collide with any catalog code. */
   customDataTypes: DataType[];
@@ -66,7 +71,9 @@ export interface Well {
   name: string;
   lat: number;
   lng: number;
-  gse: number; // Ground Surface Elevation
+  gse: number; // Ground Surface Elevation; 0 when unknown (utils/geo hasGse)
+  /** Depth of the finished well below the ground, in the region's length unit; undefined when unknown */
+  depth?: number;
   aquiferId: string;
   aquiferName: string;
   regionId: string;
@@ -129,6 +136,9 @@ export interface TemporalOptions {
   interval: '3months' | '6months' | '1year';
   minObservations: number;
   minTimeSpan: number;
+  /** Measurements only: before a well's first reading its value there is used, and after its last reading the value at
+   *  the last one, up to this many years. Absent or 0: a well has values only from its first reading to its last. */
+  holdYears?: number;
   modelCode?: string;
   modelFilePath?: string;
 }
@@ -164,6 +174,22 @@ export interface RasterOptions {
     idw: IdwOptions;
   };
   general: GeneralInterpolationOptions;
+  /** Wells of the aquifer less than `meters` apart: the well each place kept */
+  places?: RasterPlaceOptions;
+}
+
+/** Which well a place keeps: see services/sharedLocations.ts */
+export type PlaceKeepRule = 'neighbors' | 'record' | 'count' | 'shallowest' | 'deepest';
+
+/** How a map handled wells at one place: one kept at each, the others left out */
+export interface RasterPlaceOptions {
+  meters: number;
+  rule: PlaceKeepRule;
+  places: number;
+  /** Places where the well was picked by hand, not by the rule */
+  byHand: number;
+  /** Wells left out of the map, with the well kept at their place */
+  leftOut: { id: string; keptId: string }[];
 }
 
 export interface RasterFrameStats {
@@ -193,6 +219,11 @@ export interface RasterAnalysisResult {
   options?: RasterOptions;
   generatedAt?: string;
   stats?: RasterFrameStats[];
+  /** Wells closer than the place distance, and the places they share, averaged into one point each
+   *  (maps made before Spatial Analysis kept one well per place, at 10 m) */
+  colocated?: { wells: number; places: number };
+  /** Each well on the maps: the first and last map date at which it has a value (maps made before November 2026 lack it) */
+  wellSpans?: Record<string, [string, string]>;
 }
 
 export interface CrossSectionProfile {
@@ -217,31 +248,62 @@ export interface RasterAnalysisMeta {
   createdAt: string;
   options?: RasterOptions;
   generatedAt?: string;
+  colocated?: { wells: number; places: number };
 }
 
+/**
+ * A gap-filling model's settings. Version 2 models are made by MC+LNN (decision 88a); a file without `version` was made by
+ * the ELM and can only be deleted (decision 102), see isCurrentModel.
+ */
 export interface ImputationParams {
-  startDate: string;       // output start
-  endDate: string;         // output end
-  gldasStartDate: string;  // training start (full GLDAS range)
-  gldasEndDate: string;    // training end
-  minSamples: number;
-  gapSize: number;       // days
-  padSize: number;       // days
-  hiddenUnits: number;
-  lambda: number;
+  version: 2;
+  startDate: string;        // the model's first month (YYYY-MM-01): the aquifer's first reading
+  endDate: string;          // its last month: the aquifer's last reading
+  minObservations: number;  // a well is filled when it has at least this many readings
+  minTimeSpan: number;      //   over at least this many years
+  holdYears: number;        // months filled before a well's first reading and after its last, in years
+  check: boolean;           // whether the hidden-readings check ran
+}
+
+/**
+ * A well's hold-out check: the readings between `from` and `to` were left out, MC+LNN filled the well again without them,
+ * and the stretch was also filled by the PCHIP curve across it. `model` and `pchip` are the RMSE of each against the `n`
+ * hidden readings, in the region's length unit.
+ */
+export interface ImputationCheck {
+  from: string;
+  to: string;
+  n: number;
+  model: number;
+  pchip: number;
 }
 
 export interface ImputationWellMetrics {
-  r2: number;
-  rmse: number;
+  /** 'mc-lnn' when MC+LNN filled the well; 'simple' when it could not (PCHIP inside the record, readings held outside) */
+  filled: 'mc-lnn' | 'simple';
+  /** Why MC+LNN could not fill the well */
+  reason?: string;
+  neighbours?: number;
+  /** MC+LNN's estimates at the measured months, each made without that stretch of the record, against the monthly readings */
+  r2?: number;
+  rmse?: number;
+  check?: ImputationCheck;  // absent when the check was off or the well has too few readings to hide a stretch
 }
 
-export interface ImputationDataRow {
-  well_id: string;
-  date: string;          // ISO date, monthly
-  model: number | null;  // ELM prediction
-  pchip: number | null;  // PCHIP interpolation
-  combined: number;      // resolved: pchip where available, else model
+/**
+ * One well's monthly series from `start` (YYYY-MM-01), one entry per month: the filled value, how it was filled (`source`,
+ * one letter per month: p PCHIP between readings, m MC+LNN, h a level held), and MC+LNN's own estimate
+ * (`model`, null where it isn't used beyond the record; absent when MC+LNN could not fill the well).
+ */
+export interface ImputationWellSeries {
+  start: string;
+  values: number[];
+  source: string;
+  /** MC+LNN's estimate for every month, fitted on all the well's readings (wells MC+LNN filled) */
+  model?: (number | null)[];
+  /** MC+LNN's test values, [index into values, value], one per month with readings, each predicted with that sixth of the
+   *  record left out; R² and RMSE come from them. Missing in models made before they were kept apart from `model`. */
+  test?: [number, number][];
 }
 
 export interface ImputationModelResult {
@@ -255,7 +317,7 @@ export interface ImputationModelResult {
   createdAt: string;
   params: ImputationParams;
   wellMetrics: Record<string, ImputationWellMetrics>;
-  data: ImputationDataRow[];
+  data: Record<string, ImputationWellSeries>;
   log: string[];
 }
 
@@ -272,6 +334,9 @@ export interface ImputationModelMeta {
   createdAt: string;
   wellMetrics: Record<string, ImputationWellMetrics>;
 }
+
+/** False for a model made by the ELM (no params.version), which the app lists only so it can be deleted */
+export const isCurrentModel = (m: { params?: { version?: number } }) => m.params?.version === 2;
 
 /** What the map draws, set from the DISPLAY section of the left panel. */
 export interface MapDisplay {

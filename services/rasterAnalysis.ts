@@ -3,9 +3,9 @@ import {
   Aquifer, Region, Well, Measurement,
   RasterAnalysisParams, RasterAnalysisResult, RasterGrid, RasterFrame, RasterFrameStats,
   SpatialMethod, KrigingOptions, IdwOptions, GeneralInterpolationOptions, TemporalOptions, RasterOptions,
-  ImputationModelResult,
+  ImputationModelResult, RasterPlaceOptions, isCurrentModel,
 } from '../types';
-import { isPointInGeoJSON } from '../utils/geo';
+import { isPointInGeoJSON, groupNearbyPoints, COLOCATED_METERS } from '../utils/geo';
 import { interpolatePCHIP, interpolateLinear, kernelSmooth, smoothModelCombined } from '../utils/interpolation';
 import { krigGrid, estimateVariogramParams } from './kriging';
 import { idwGrid } from './idw';
@@ -22,6 +22,8 @@ export interface RasterPipelineInput {
   };
   general: GeneralInterpolationOptions;
   title: string;
+  /** The wells passed in are already one per place; this records how */
+  places?: RasterPlaceOptions;
 }
 
 // Generate interval dates between start and end (inclusive) as ISO strings.
@@ -114,106 +116,42 @@ export async function runRasterAnalysis(
   const wellInterp = new Map<string, { well: Well; values: (number | null)[] }>();
   const wellById = new Map(wells.map(w => [w.id, w]));
 
-  if (temporal.method === 'model' && temporal.modelFilePath) {
-    // Model-based temporal interpolation: fetch model JSON, use combined column
+  if ((temporal.method === 'model-direct' || temporal.method === 'model-mavg') && temporal.modelFilePath) {
+    // A gap-filling model's monthly series: its value at the map date, or its moving average
     onProgress('Loading imputation model...', 5);
     await tick();
 
     const modelResult = await readJson<ImputationModelResult>(temporal.modelFilePath);
     if (!modelResult) throw new Error(`Failed to load model: ${temporal.modelFilePath}`);
+    if (!isCurrentModel(modelResult)) throw new Error('This model was made with an older method. Run Impute Gaps again.');
 
-    // Group model data by well
-    const modelByWell = new Map<string, { dates: number[]; values: number[] }>();
-    for (const row of modelResult.data) {
-      if (!modelByWell.has(row.well_id)) modelByWell.set(row.well_id, { dates: [], values: [] });
-      const entry = modelByWell.get(row.well_id)!;
-      entry.dates.push(new Date(row.date).getTime());
-      entry.values.push(row.combined);
-    }
-
-    const modelWellIds = wells.map(w => w.id).filter(id => modelByWell.has(id));
-
+    const modelWellIds = wells.map(w => w.id).filter(id => modelResult.data[id]);
     for (let wi = 0; wi < modelWellIds.length; wi++) {
       const wellId = modelWellIds[wi];
       const well = wellById.get(wellId)!;
-      const { dates: modelDates, values: modelValues } = modelByWell.get(wellId)!;
-
-      onProgress(`Model interpolation well ${wi + 1}/${modelWellIds.length}...`, 5 + (wi / modelWellIds.length) * 25);
-      if (wi % 5 === 0) await tick();
-
-      if (modelDates.length < 2) continue;
-
-      const minT = modelDates[0];
-      const maxT = modelDates[modelDates.length - 1];
-
-      // PCHIP interpolate the monthly model data to the requested interval timestamps
-      const validTargets: number[] = [];
-      const validIndices: number[] = [];
-      for (let i = 0; i < intervalTimestamps.length; i++) {
-        const t = intervalTimestamps[i];
-        if (t >= minT && t <= maxT) {
-          validTargets.push(t);
-          validIndices.push(i);
-        }
-      }
-
-      const interpValues: (number | null)[] = intervalTimestamps.map(() => null);
-      if (validTargets.length > 0) {
-        const interpolated = interpolatePCHIP(modelDates, modelValues, validTargets);
-        for (let i = 0; i < validIndices.length; i++) {
-          interpValues[validIndices[i]] = interpolated[i];
-        }
-      }
-
-      wellInterp.set(wellId, { well, values: interpValues });
-    }
-  } else if ((temporal.method === 'model-direct' || temporal.method === 'model-mavg') && temporal.modelFilePath) {
-    // Model-based: direct lookup or smoothed moving average
-    onProgress('Loading imputation model...', 5);
-    await tick();
-
-    const modelResult = await readJson<ImputationModelResult>(temporal.modelFilePath);
-    if (!modelResult) throw new Error(`Failed to load model: ${temporal.modelFilePath}`);
-
-    // Group model data by well
-    const modelByWell = new Map<string, { date: string; combined: number }[]>();
-    for (const row of modelResult.data) {
-      if (!modelByWell.has(row.well_id)) modelByWell.set(row.well_id, []);
-      modelByWell.get(row.well_id)!.push({ date: row.date, combined: row.combined });
-    }
-
-    const modelWellIds = wells.map(w => w.id).filter(id => modelByWell.has(id));
-
-    for (let wi = 0; wi < modelWellIds.length; wi++) {
-      const wellId = modelWellIds[wi];
-      const well = wellById.get(wellId)!;
-      const rows = modelByWell.get(wellId)!;
+      const series = modelResult.data[wellId];
 
       onProgress(`Model ${temporal.method === 'model-direct' ? 'direct' : 'MA'} well ${wi + 1}/${modelWellIds.length}...`, 5 + (wi / modelWellIds.length) * 25);
       if (wi % 5 === 0) await tick();
 
-      // Build timestamp→value map (direct or smoothed)
-      let tsMap: Map<number, number>;
+      const y = parseInt(series.start.slice(0, 4)), mo = parseInt(series.start.slice(5, 7)) - 1;
+      const rows = series.values.map((combined, k) => ({ date: new Date(Date.UTC(y, mo + k, 1)).toISOString().slice(0, 10), combined }));
 
+      // Timestamp → value, direct or smoothed
+      const tsMap = new Map<number, number>();
       if (temporal.method === 'model-mavg') {
         const { dates, values } = smoothModelCombined(rows, temporal.maWindow);
-        tsMap = new Map();
         for (let i = 0; i < dates.length; i++) tsMap.set(dates[i], values[i]);
       } else {
-        // model-direct: exact lookup by timestamp
-        tsMap = new Map();
-        for (const r of rows) tsMap.set(new Date(r.date).getTime(), r.combined);
+        for (const r of rows) tsMap.set(Date.parse(r.date), r.combined);
       }
 
-      // Map interval timestamps to values via exact lookup or nearest 1st-of-month
+      // Map dates fall on the 1st of a month; any other date takes its month's value
       const interpValues: (number | null)[] = intervalTimestamps.map(t => {
         const exact = tsMap.get(t);
         if (exact !== undefined) return exact;
-        // Try snapping to 1st of month (intervals should already align)
         const d = new Date(t);
-        const snap = new Date(d.getFullYear(), d.getMonth(), 1).getTime();
-        const snapped = tsMap.get(snap);
-        return snapped !== undefined ? snapped : null;
+        return tsMap.get(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1)) ?? null;
       });
 
       wellInterp.set(wellId, { well, values: interpValues });
@@ -276,11 +214,37 @@ export async function runRasterAnalysis(
         }
       }
 
+      // Hold: the method's value at the first reading before it, and at the last reading after it
+      const holdMs = (temporal.holdYears ?? 0) * 365.25 * 24 * 60 * 60 * 1000;
+      if (holdMs > 0) {
+        const ends = [minT, maxT];
+        const [atFirst, atLast] = temporal.method === 'moving-average' ? kernelSmooth(xValues, yValues, ends, temporal.maWindow)
+          : temporal.method === 'linear' ? interpolateLinear(xValues, yValues, ends)
+          : interpolatePCHIP(xValues, yValues, ends);
+        interpValues = interpValues.map((v, i) => {
+          const t = intervalTimestamps[i];
+          if (t < minT && t >= minT - holdMs) return atFirst;
+          if (t > maxT && t <= maxT + holdMs) return atLast;
+          return v;
+        });
+      }
+
       wellInterp.set(wellId, { well, values: interpValues });
     }
   }
 
   console.log(`[RasterAnalysis] ${wellInterp.size}/${wells.length} wells qualified (method=${temporal.method}, minObs=${temporal.minObservations}, minSpan=${temporal.minTimeSpan}yr)`);
+
+  // The wells' values before any log transform, for the statistics, and the first and last map date each well has a value
+  const wellValues = [...wellInterp.values()].map(e => e.values.slice());
+  const wellSpans: Record<string, [string, string]> = {};
+  for (const [id, { values }] of wellInterp) {
+    const first = values.findIndex(v => v !== null && Number.isFinite(v));
+    if (first < 0) continue;
+    let last = values.length - 1;
+    while (values[last] === null || !Number.isFinite(values[last]!)) last--;
+    wellSpans[id] = [intervalDates[first], intervalDates[last]];
+  }
 
   // Apply log transform to well values before spatial interpolation.
   // Non-positive values have no log — treat them as missing rather than
@@ -291,7 +255,40 @@ export async function runRasterAnalysis(
     }
   }
 
-  // Step 4: Compute variogram from all wells' mean values (kriging only)
+  // Step 4: Group wells closer than the place distance. The dialog has
+  // already kept one well per place, so this finds none; it stays for any
+  // other caller. Kriging can't solve with two wells at one spot, and IDW
+  // would count the spot twice, so a group is averaged into one point at
+  // every timestep, for both methods.
+  const placeMeters = input.places?.meters ?? COLOCATED_METERS;
+  const entries = [...wellInterp.values()].filter(e => e.values.some(v => v !== null && Number.isFinite(v)));
+  const groups = groupNearbyPoints(entries.map(e => e.well.lat), entries.map(e => e.well.lng), placeMeters)
+    .map(g => g.map(i => entries[i]));
+  const shared = groups.filter(g => g.length > 1);
+  const colocated = { wells: shared.reduce((s, g) => s + g.length, 0), places: shared.length };
+  if (colocated.places > 0) {
+    console.log(`[RasterAnalysis] ${colocated.wells} wells at ${colocated.places} places within ${placeMeters} m of each other, averaged`);
+  }
+
+  // One point per group: the mean location and value of the members that have
+  // a value (all of them with ti undefined, each member's mean value)
+  const groupPoint = (g: typeof entries, ti?: number) => {
+    let lat = 0, lng = 0, val = 0, n = 0;
+    for (const { well, values } of g) {
+      let v: number | null;
+      if (ti === undefined) {
+        const valid = values.filter((x): x is number => x !== null && Number.isFinite(x));
+        v = valid.length > 0 ? valid.reduce((a, b) => a + b, 0) / valid.length : null;
+      } else {
+        v = values[ti];
+      }
+      if (v === null || !Number.isFinite(v)) continue;
+      lat += well.lat; lng += well.lng; val += v; n++;
+    }
+    return n > 0 ? { lat: lat / n, lng: lng / n, value: val / n } : null;
+  };
+
+  // Variogram from each point's mean value (kriging only)
   let variogramParams: { sill: number; range: number; nugget: number } | undefined;
 
   if (spatial.method === 'kriging') {
@@ -299,12 +296,12 @@ export async function runRasterAnalysis(
     const allWellLngs: number[] = [];
     const allWellMeanValues: number[] = [];
 
-    for (const [, { well, values }] of wellInterp) {
-      const validValues = values.filter((v): v is number => v !== null && Number.isFinite(v));
-      if (validValues.length > 0) {
-        allWellLats.push(well.lat);
-        allWellLngs.push(well.lng);
-        allWellMeanValues.push(validValues.reduce((a, b) => a + b, 0) / validValues.length);
+    for (const g of groups) {
+      const p = groupPoint(g);
+      if (p) {
+        allWellLats.push(p.lat);
+        allWellLngs.push(p.lng);
+        allWellMeanValues.push(p.value);
       }
     }
 
@@ -313,7 +310,7 @@ export async function runRasterAnalysis(
       rangeMode: spatial.kriging.rangeMode,
       rangeValue: spatial.kriging.rangeValue,
     });
-    console.log(`[RasterAnalysis] Using single variogram for all ${intervalDates.length} timesteps, ${allWellLats.length} wells total`);
+    console.log(`[RasterAnalysis] Using single variogram for all ${intervalDates.length} timesteps, ${allWellLats.length} points total`);
   }
 
   // Step 5: Spatial interpolation per timestep
@@ -324,21 +321,21 @@ export async function runRasterAnalysis(
     onProgress(`${methodLabel} timestep ${ti + 1}/${intervalDates.length}...`, 30 + (ti / intervalDates.length) * 50);
     await tick();
 
-    // Collect wells that have a value at this timestep
+    // Collect the points that have a value at this timestep
     const activeLats: number[] = [];
     const activeLngs: number[] = [];
     const activeValues: number[] = [];
 
-    for (const [, { well, values }] of wellInterp) {
-      const val = values[ti];
-      if (val !== null && Number.isFinite(val)) {
-        activeLats.push(well.lat);
-        activeLngs.push(well.lng);
-        activeValues.push(val);
+    for (const g of groups) {
+      const p = groupPoint(g, ti);
+      if (p) {
+        activeLats.push(p.lat);
+        activeLngs.push(p.lng);
+        activeValues.push(p.value);
       }
     }
 
-    console.log(`[RasterAnalysis] Timestep ${intervalDates[ti]}: ${activeValues.length} wells, values [${Math.min(...activeValues).toFixed(1)}, ${Math.max(...activeValues).toFixed(1)}]`);
+    console.log(`[RasterAnalysis] Timestep ${intervalDates[ti]}: ${activeValues.length} points, values [${Math.min(...activeValues).toFixed(1)}, ${Math.max(...activeValues).toFixed(1)}]`);
 
     let gridValues: (number | null)[];
     if (activeValues.length >= 2) {
@@ -398,16 +395,16 @@ export async function runRasterAnalysis(
     frames.push({ date: intervalDates[ti], values: gridValues });
   }
 
-  // Step 6: Compute per-frame statistics from well-level values
+  // Step 6: Compute per-frame statistics from well-level values, in the data's own units
   onProgress('Computing statistics...', 82);
   await tick();
 
   const stats: RasterFrameStats[] = [];
   for (let ti = 0; ti < intervalDates.length; ti++) {
     const vals: number[] = [];
-    for (const [, { values }] of wellInterp) {
+    for (const values of wellValues) {
       const v = values[ti];
-      if (v !== null) vals.push(v);
+      if (v !== null && Number.isFinite(v)) vals.push(v);
     }
     if (vals.length === 0) {
       stats.push({ date: intervalDates[ti], count: 0, min: 0, max: 0, mean: 0, std: 0, median: 0, p25: 0, p75: 0 });
@@ -480,6 +477,7 @@ export async function runRasterAnalysis(
     temporal: { ...temporal },
     spatial: { ...spatial },
     general: { ...general },
+    ...(input.places ? { places: input.places } : {}),
   };
 
   const result: RasterAnalysisResult = {
@@ -497,6 +495,8 @@ export async function runRasterAnalysis(
     options,
     generatedAt: new Date().toISOString(),
     stats,
+    colocated,
+    wellSpans,
   };
 
   // Save to My Data — per-aquifer subfolder with raster_ prefix.

@@ -16,6 +16,8 @@ export interface USGSWell {
   lat: number;
   lng: number;
   gse: number;
+  /** USGS well_constructed_depth, feet below land surface */
+  depthFt?: number;
 }
 
 export interface USGSMeasurement {
@@ -29,6 +31,25 @@ export interface USGSDataQualityReport {
   kept: number;
   fixed: { count: number; details: string[] };
   dropped: { count: number; details: string[] };
+  /** Every record dropped or fixed, for the downloadable report (the details lists are capped) */
+  rows: USGSReportRow[];
+}
+
+/** One line of the downloadable report: a record that was dropped, or whose date was fixed */
+export type USGSReportRow = {
+  issue: string;
+  well_id: string;
+  /** The date as the USGS gave it */
+  date: string;
+  /** The depth to water the USGS reported, in feet below land surface */
+  depth_ft: string;
+  result: string;
+};
+
+export const USGS_REPORT_HEADERS = ['issue', 'well_id', 'date', 'depth_ft', 'result'];
+
+export function usgsReportRow(m: USGSMeasurement, issue: string, result = 'dropped'): USGSReportRow {
+  return { issue, well_id: m.siteId, date: m.date, depth_ft: String(m.value), result };
 }
 
 const BASE_URL = 'https://api.waterdata.usgs.gov/ogcapi/v0';
@@ -134,12 +155,16 @@ export async function fetchUSGSWells(
 
       // USGS OGC API property names (with fallbacks for older schemas)
       const altFt = parseFloat(String(props.altitude ?? props.altitude_of_gage_or_measuring_point ?? 0)) || 0;
+      // The depth of the finished well. Its hole depth is no stand-in: nested
+      // wells built in one borehole all share the hole's depth
+      const depthFt = parseFloat(String(props.well_constructed_depth ?? ''));
       wells.push({
         siteId: props.id || props.monitoring_location_identifier || '',
         siteName: props.monitoring_location_name || '',
         lat: coords[1],
         lng: coords[0],
         gse: altFt ? altFt * 0.3048 : 0, // USGS altitude is in feet; convert to meters
+        ...(Number.isFinite(depthFt) ? { depthFt } : {}),
       });
     }
 
@@ -176,7 +201,9 @@ export function validateUSGSMeasurements(
     kept: 0,
     fixed: { count: 0, details: [] },
     dropped: { count: 0, details: [] },
+    rows: [],
   };
+  const duplicateDetails: string[] = [];
 
   const seen = new Set<string>();
   const kept: USGSMeasurement[] = [];
@@ -187,6 +214,7 @@ export function validateUSGSMeasurements(
     if (dropReason) {
       report.dropped.count++;
       addDetail(report.dropped.details, dropReason);
+      report.rows.push(usgsReportRow(m, 'Date not read'));
       continue;
     }
 
@@ -194,6 +222,7 @@ export function validateUSGSMeasurements(
     if (m.value < -10000 || m.value > 100000) {
       report.dropped.count++;
       addDetail(report.dropped.details, `Extreme value (${m.value}) for ${m.siteId} on ${date}`);
+      report.rows.push(usgsReportRow(m, 'Impossible value'));
       continue;
     }
 
@@ -201,7 +230,8 @@ export function validateUSGSMeasurements(
     const key = `${m.siteId}|${date}`;
     if (seen.has(key)) {
       report.dropped.count++;
-      addDetail(report.dropped.details, `Duplicate entry for ${m.siteId} on ${date}`);
+      duplicateDetails.push(`Duplicate entry for ${m.siteId} on ${date}`);
+      report.rows.push(usgsReportRow(m, 'Same well and date'));
       continue;
     }
     seen.add(key);
@@ -209,6 +239,8 @@ export function validateUSGSMeasurements(
     if (fixDetail) {
       report.fixed.count++;
       addDetail(report.fixed.details, fixDetail);
+      const incomplete = /^\d{4}(-\d{2})?$/.test(m.date.trim());
+      report.rows.push(usgsReportRow(m, incomplete ? 'Date incomplete' : 'Date format', `date set to ${date}`));
     }
 
     kept.push({ ...m, date });
@@ -216,13 +248,11 @@ export function validateUSGSMeasurements(
 
   report.kept = kept.length;
 
-  // Summarize duplicate detail if many
-  const dupCount = report.dropped.details.filter(d => d.startsWith('Duplicate')).length;
-  if (dupCount > 3) {
-    report.dropped.details = [
-      ...report.dropped.details.filter(d => !d.startsWith('Duplicate')),
-      `Duplicate entries removed: ${dupCount} total`
-    ];
+  // List a few duplicates, or give their total
+  if (duplicateDetails.length > 3) {
+    report.dropped.details.push(`Duplicate entries removed: ${duplicateDetails.length.toLocaleString()} total`);
+  } else {
+    report.dropped.details.push(...duplicateDetails);
   }
 
   return { measurements: kept, report };

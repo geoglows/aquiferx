@@ -1,27 +1,32 @@
 
 import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react';
 import { Layers, Map as MapIcon, ChevronRight, Activity, Wand2, Grid3x3, Upload, Loader2, Download, Table, BarChart3, Maximize2, X } from 'lucide-react';
-import { Region, Aquifer, Well, Measurement, DataType, RasterAnalysisResult, RasterAnalysisMeta, CrossSectionProfile, ImputationModelResult, ImputationModelMeta, MapDisplay, DEFAULT_MAP_DISPLAY } from './types';
+import { Region, Aquifer, Well, Measurement, DataType, RasterAnalysisResult, RasterAnalysisMeta, CrossSectionProfile, ImputationModelResult, ImputationModelMeta, MapDisplay, DEFAULT_MAP_DISPLAY, isCurrentModel } from './types';
 import { loadAllData } from './services/dataLoader';
 import { toCsv, escapeCsvField, WELLS_CSV_HEADERS } from './services/importUtils';
 import { saveFiles, deleteFile, deleteFolder, readJson, renameAnalysis, downloadRegion, copyToMyData, DataSource } from './services/dataStore';
 import SettingsDialog from './components/SettingsDialog';
 import ConfirmDialog from './components/import/ConfirmDialog';
+import MissingElevationsDialog from './components/MissingElevationsDialog';
+import { hasGse } from './utils/geo';
 import { slugify } from './utils/strings';
-import MapView, { MapViewHandle, WELL_COUNT_COLORS } from './components/MapView';
+import MapView, { MapViewHandle, WELL_COUNT_COLORS, MODEL_WELL_COLORS, ModelWellStatus } from './components/MapView';
 import Sidebar from './components/Sidebar';
 import TimeSeriesChart from './components/TimeSeriesChart';
 import ImportDataHub from './components/import/ImportDataHub';
 import DataEditor from './components/DataEditor';
+import { isoDate, dateTime } from './utils/dates';
 import SpatialAnalysisDialog from './components/SpatialAnalysisDialog';
+import StorageCoeffInput from './components/StorageCoeffInput';
 import ImputationWizard from './components/ImputationWizard';
 import ModelTimeSeries from './components/ModelTimeSeries';
-import { fetchGldasDateRange } from './services/gldasFetch';
 import RasterInfoDialog from './components/RasterInfoDialog';
 import ModelInfoDialog from './components/ModelInfoDialog';
 import RasterOverlay from './components/RasterOverlay';
 import CrossSectionChart from './components/CrossSectionChart';
-import { computeStorageChange } from './utils/storageVolume';
+import { fetchGseBatch } from './services/gseLookup';
+import { computeStorageChange, formatVolume, volumeForCsv } from './utils/storageVolume';
+import { niceAxis, stepsForHeight, yearTicks } from './utils/chartAxes';
 import RasterStatsChart from './components/RasterStatsChart';
 import {
   LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, ReferenceLine
@@ -71,8 +76,8 @@ const App: React.FC = () => {
   const [mapDisplay, setMapDisplay] = useState<MapDisplay>(() => {
     try {
       const saved = JSON.parse(localStorage.getItem('aqx-map-display') || '{}');
-      // The date filter is about one region's record, so it starts off each visit
-      return { ...DEFAULT_MAP_DISPLAY, ...saved, filterDates: false, filterMinYear: '', filterMaxYear: '' };
+      // The well filters start off each visit: one left on from last time hides wells with nothing to say why
+      return { ...DEFAULT_MAP_DISPLAY, ...saved, minObs: 0, filterDates: false, filterMinYear: '', filterMaxYear: '' };
     } catch { return DEFAULT_MAP_DISPLAY; }
   });
   const updateMapDisplay = useCallback((patch: Partial<MapDisplay>) => {
@@ -104,9 +109,22 @@ const App: React.FC = () => {
   const [modelMeta, setModelMeta] = useState<ImputationModelMeta[]>([]);
   const [imputationDialogOpen, setImputationDialogOpen] = useState(false);
   const [selectedModel, setSelectedModel] = useState<ImputationModelResult | null>(null);
-  const [gldasDateRange, setGldasDateRange] = useState<{ min: string; max: string } | null>(null);
+  // The open model's wells and how each was filled, for the map's well colours (decision 111a)
+  const modelWellStatus = useMemo<ModelWellStatus | null>(() => {
+    if (!selectedModel || !isCurrentModel(selectedModel) || selectedDataType !== 'wte') return null;
+    if (selectedModel.aquiferId !== selectedAquifer?.id || selectedModel.regionId !== selectedAquifer?.regionId) return null;
+    return new Map(Object.entries(selectedModel.wellMetrics).map(([id, m]) => [id, m.filled]));
+  }, [selectedModel, selectedAquifer?.id, selectedAquifer?.regionId, selectedDataType]);
+  // A well MC+LNN could not fill has no MC+LNN line to compare, so its chart always shows the saved series (decision 112a)
+  const modelWellHasEstimate = !!selectedModel && selectedWells.length === 1
+    && selectedModel.wellMetrics?.[selectedWells[0].id]?.filled === 'mc-lnn';
+  // A model made by the ELM, clicked: it can only be deleted (decision 102)
+  const [oldModelNotice, setOldModelNotice] = useState<ImputationModelMeta | null>(null);
   const [showCombinedModel, setShowCombinedModel] = useState(false);
   const [crossSectionProfile, setCrossSectionProfile] = useState<CrossSectionProfile | null>(null);
+  // The cross section's GSE checkbox, and the ground surface fetched for the line drawn (key: its ends and unit)
+  const [showSectionGround, setShowSectionGround] = useState(false);
+  const [sectionGround, setSectionGround] = useState<{ key: string; values?: (number | null)[]; source?: string; error?: string } | null>(null);
   const [activeTimeSeriesTab, setActiveTimeSeriesTab] = useState<'waterLevel' | 'storageChange' | 'rasterStats' | 'crossSection'>('waterLevel');
   // Playback frame state lives in RasterFrameContext (provider above App)
   // so 500ms ticks don't re-render this whole component — see
@@ -213,11 +231,20 @@ const App: React.FC = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedRegion?.id]);
 
-  // Clear trend analysis when region or data type changes
+  // Trends stay on from one region to the next, recomputed for the region now
+  // open (window cut back to its record); Home or another data type turns them off
   useEffect(() => {
-    setTrendColors(null);
-    setAquiferTrendColors(null);
-    setShowTrends(false);
+    if (!showTrends) return;
+    if (!selectedRegion || selectedDataType !== 'wte') {
+      setTrendColors(null);
+      setAquiferTrendColors(null);
+      setShowTrends(false);
+      return;
+    }
+    const w = Math.min(trendWindowYears, trendWindowMax);
+    setTrendWindowYears(w);
+    computeTrendColors(w);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedRegion?.id, selectedDataType]);
 
   // Clear the active raster/model when the aquifer changes, unless it
@@ -266,12 +293,37 @@ const App: React.FC = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [crossSectionProfile]);
 
+  // Fetch the ground surface at the line's samples once per line, when GSE is checked, from the same source as the
+  // wells' GSE (services/gseLookup.ts)
+  const sectionKey = crossSectionProfile
+    ? [crossSectionProfile.start.lat, crossSectionProfile.start.lng, crossSectionProfile.end.lat, crossSectionProfile.end.lng, selectedRegion?.lengthUnit || 'ft'].join(',')
+    : '';
+  useEffect(() => {
+    // Fetched already for this line; a fetch cut off by unchecking, or one that failed, starts again
+    if (!showSectionGround || !crossSectionProfile || (sectionGround?.key === sectionKey && sectionGround.values)) return;
+    let cancelled = false;
+    const { start, end, distances } = crossSectionProfile;
+    const n = distances.length;
+    const points = distances.map((_, i) => {
+      const t = n > 1 ? i / (n - 1) : 0;
+      return { id: String(i), lat: start.lat + t * (end.lat - start.lat), lng: start.lng + t * (end.lng - start.lng) };
+    });
+    setSectionGround({ key: sectionKey });
+    fetchGseBatch(points, { lengthUnit: selectedRegion?.lengthUnit || 'ft' })
+      .then(r => {
+        if (!cancelled) setSectionGround({ key: sectionKey, values: points.map(p => r.values.get(p.id) ?? null), source: r.source });
+      })
+      .catch(e => { if (!cancelled) setSectionGround({ key: sectionKey, error: String(e?.message || e) }); });
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [showSectionGround, sectionKey]);
+
   // Compute the data time range (in years) for the selected region/data type
   const dataTimeRangeYears = useMemo(() => {
     if (!selectedRegion) return 0;
     let minT = Infinity;
     for (const m of measurements) {
-      if (m.dataType !== selectedDataType) continue;
+      if (m.dataType !== selectedDataType || m.regionId !== selectedRegion.id) continue;
       const t = new Date(m.date).getTime();
       if (!isNaN(t) && t < minT) minT = t;
     }
@@ -345,8 +397,10 @@ const App: React.FC = () => {
       return;
     }
     if (!selectedRegion) return;
+    const w = Math.min(trendWindowYears, trendWindowMax);
+    setTrendWindowYears(w);
     setShowTrendLine(true);
-    computeTrendColors(trendWindowYears);
+    computeTrendColors(w);
     setShowTrends(true);
   };
 
@@ -525,6 +579,10 @@ const App: React.FC = () => {
 
   // --- Imputation model handlers ---
   const handleLoadModel = async (meta: ImputationModelMeta) => {
+    if (!isCurrentModel(meta)) {
+      setOldModelNotice(meta);
+      return;
+    }
     setLoadingModelCode(meta.code);
     try {
       const fullResult = await readJson<ImputationModelResult>(meta.filePath);
@@ -597,16 +655,7 @@ const App: React.FC = () => {
       setCopyPrompt({ regionId: selectedRegion.id, action: 'impute its water levels' });
       return;
     }
-    // Open immediately; fetch the GLDAS date range in the background.
-    // Awaiting it first made the button appear dead for up to 15s when the
-    // GLDAS service is slow — the wizard already handles a null range and
-    // back-fills once it arrives.
     setImputationDialogOpen(true);
-    if (!gldasDateRange) {
-      fetchGldasDateRange()
-        .then(range => setGldasDateRange(range))
-        .catch(e => console.warn('Could not fetch GLDAS date range:', e));
-    }
   };
 
   // Active data type object
@@ -659,10 +708,23 @@ const App: React.FC = () => {
   const wellTimeRanges = useMemo<Map<string, [number, number]> | null>(() => {
     if (!showActiveWells || !rasterResult) return null;
 
+    // A map made since November 2026 saves the dates each of its wells has a value
+    if (rasterResult.wellSpans) {
+      const shown = new Set(filteredWells.map(w => w.id));
+      const ranges = new Map<string, [number, number]>();
+      for (const [id, [first, last]] of Object.entries(rasterResult.wellSpans)) {
+        if (shown.has(id)) ranges.set(id, [Date.parse(first), Date.parse(last)]);
+      }
+      return ranges;
+    }
+
+    // Older maps: worked out again from the readings, less the wells left out at shared places
     const opts = rasterResult.options;
+    const leftOut = new Set((opts?.places?.leftOut ?? []).map(x => x.id));
     const dataType = rasterResult.dataType;
     const minObs = opts?.temporal.minObservations ?? 2;
     const minSpanYears = opts?.temporal.minTimeSpan ?? 0;
+    const holdMs = (opts?.temporal.holdYears ?? 0) * 365.25 * 24 * 60 * 60 * 1000;
 
     // Single pass over measurements (was O(wells x measurements), which
     // froze the tab when toggling Active Wells on large datasets)
@@ -684,11 +746,12 @@ const App: React.FC = () => {
 
     const ranges = new Map<string, [number, number]>();
     for (const w of filteredWells) {
+      if (leftOut.has(w.id)) continue;
       const entry = byWellKey.get(`${w.regionId}:${w.aquiferId}:${w.id}`);
       if (!entry || entry.count < Math.max(2, minObs)) continue;
       const spanYears = (entry.maxT - entry.minT) / (365.25 * 24 * 60 * 60 * 1000);
       if (spanYears < minSpanYears) continue;
-      ranges.set(w.id, [entry.minT, entry.maxT]);
+      ranges.set(w.id, [entry.minT - holdMs, entry.maxT + holdMs]);
     }
     return ranges;
   }, [showActiveWells, rasterResult, filteredWells, measurements]);
@@ -756,6 +819,18 @@ const App: React.FC = () => {
     });
   }, [allRasterResults, storageCoeff, storageVolumeUnit, selectedRegion?.lengthUnit]);
 
+  // The storage chart's y axis over every curve on it, with as many round ticks as its height has room for
+  const [storageChartH, setStorageChartH] = useState(0);
+  const storageAxis = useMemo(() => {
+    let lo = Infinity, hi = -Infinity;
+    for (const row of storageChartData) {
+      for (const [k, v] of Object.entries(row)) {
+        if (k !== 'date' && Number.isFinite(v)) { lo = Math.min(lo, v); hi = Math.max(hi, v); }
+      }
+    }
+    return niceAxis(lo, hi, stepsForHeight(storageChartH));
+  }, [storageChartData, storageChartH]);
+
   const handleWellClick = (well: Well, shiftKey: boolean) => {
     if (shiftKey) {
       setSelectedWells(prev =>
@@ -779,6 +854,21 @@ const App: React.FC = () => {
   // Regions whose length unit and single-unit setting are fixed: wells store
   // ground elevation in the region's unit and sit in its aquifers.
   const regionsWithWells = useMemo(() => new Set(wells.map(w => w.regionId)), [wells]);
+  // Wells with no ground surface elevation, for the region menu's lookup
+  const missingGseCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const w of wells) if (!hasGse(w.gse)) counts.set(w.regionId, (counts.get(w.regionId) ?? 0) + 1);
+    return counts;
+  }, [wells]);
+  const [elevationsRegionId, setElevationsRegionId] = useState<string | null>(null);
+  const aquiferWellCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const w of wells) {
+      const key = `${w.regionId}:${w.aquiferId}`;
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    return counts;
+  }, [wells]);
 
   const handleEditRegion = async (regionId: string, newName: string, lengthUnit: 'ft' | 'm', singleUnit: boolean) => {
     const region = regions.find(r => r.id === regionId);
@@ -931,6 +1021,7 @@ const App: React.FC = () => {
       lat: String(w.lat),
       long: String(w.lng),
       gse: String(w.gse),
+      well_depth: w.depth != null ? String(w.depth) : '',
       aquifer_id: w.aquiferId,
       aquifer_name: w.aquiferName,
     })));
@@ -963,15 +1054,16 @@ const App: React.FC = () => {
 
     // Model-aware export
     if (selectedModel && selectedWells.length === 1) {
-      const modelRows = selectedModel.data
-        .filter(r => r.well_id === selectedWells[0].id)
-        .sort((a, b) => a.date.localeCompare(b.date));
-      if (modelRows.length === 0) return;
+      const series = selectedModel.data[selectedWells[0].id];
+      if (!series) return;
 
-      const headers = 'Date,PCHIP,ELM,Combined';
-      const csvRows = modelRows.map(r => {
-        const combined = r.pchip != null ? r.pchip : r.model;
-        return `${r.date},${r.pchip ?? ''},${r.model ?? ''},${combined ?? ''}`;
+      // One row per month: the filled value, how it was filled, and MC+LNN's own estimate
+      const how: Record<string, string> = { p: 'PCHIP', m: 'MC+LNN', h: 'held level' };
+      const y = parseInt(series.start.slice(0, 4)), mo = parseInt(series.start.slice(5, 7)) - 1;
+      const headers = 'Date,Value,Filled by,MC+LNN';
+      const csvRows = series.values.map((v, k) => {
+        const date = new Date(Date.UTC(y, mo + k, 1)).toISOString().slice(0, 10);
+        return `${date},${v},${how[series.source[k]] ?? ''},${series.model?.[k] ?? ''}`;
       });
 
       const csvContent = [headers, ...csvRows].join('\n');
@@ -989,14 +1081,19 @@ const App: React.FC = () => {
 
     if (selectedWellMeasurements.length === 0) return;
 
+    // YYYY-MM-DD dates and the well ID, so the file reads the same in any
+    // locale and can be imported again
     const unit = activeDataType.unit;
-    const headers = ['Date', `${activeDataType.name} (${unit})`, 'Well Name', 'Aquifer ID'];
+    const headers = ['Date', `${activeDataType.name} (${unit})`, 'Well ID', 'Well Name', 'Aquifer ID'];
+    const nameOf = new Map(selectedWells.map(w => [w.id, w.name]));
     const rows = selectedWellMeasurements
-      .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime())
-      .map(m => [
-        new Date(m.date).toLocaleDateString(),
+      .map(m => ({ m, date: isoDate(m.date) }))
+      .sort((a, b) => a.date.localeCompare(b.date) || a.m.wellId.localeCompare(b.m.wellId))
+      .map(({ m, date }) => [
+        date,
         m.value.toString(),
-        m.wellName,
+        m.wellId,
+        m.wellName || nameOf.get(m.wellId) || '',
         m.aquiferId
       ]);
 
@@ -1019,7 +1116,7 @@ const App: React.FC = () => {
   const handleChartEditMeasurement = async (wellId: string, date: number, newValue: number) => {
     const well = selectedWells.find(w => w.id === wellId);
     const updatedMeasurements = measurements.map(m =>
-      m.wellId === wellId && m.regionId === well?.regionId && m.aquiferId === well?.aquiferId && new Date(m.date).getTime() === date && m.dataType === selectedDataType
+      m.wellId === wellId && m.regionId === well?.regionId && m.aquiferId === well?.aquiferId && dateTime(m.date) === date && m.dataType === selectedDataType
         ? { ...m, value: newValue }
         : m
     );
@@ -1029,7 +1126,7 @@ const App: React.FC = () => {
   const handleChartDeleteMeasurement = async (wellId: string, date: number) => {
     const well = selectedWells.find(w => w.id === wellId);
     const updatedMeasurements = measurements.filter(m =>
-      !(m.wellId === wellId && m.regionId === well?.regionId && m.aquiferId === well?.aquiferId && new Date(m.date).getTime() === date && m.dataType === selectedDataType)
+      !(m.wellId === wellId && m.regionId === well?.regionId && m.aquiferId === well?.aquiferId && dateTime(m.date) === date && m.dataType === selectedDataType)
     );
     await handleDataEditorSave(updatedMeasurements);
   };
@@ -1146,7 +1243,10 @@ const App: React.FC = () => {
         onToggleRegionVisibility={toggleRegionVisibility}
         onEditRegion={handleEditRegion}
         regionsWithWells={regionsWithWells}
+        aquiferWellCounts={aquiferWellCounts}
         onDownloadRegion={handleDownloadRegion}
+        missingGseCounts={missingGseCounts}
+        onLookUpElevations={setElevationsRegionId}
         onDeleteRegion={handleDeleteRegion}
         onRenameAquifer={handleRenameAquifer}
         onDeleteAquifer={handleDeleteAquifer}
@@ -1234,10 +1334,12 @@ const App: React.FC = () => {
           <div className="flex items-center space-x-3 flex-shrink-0 ml-4">
             {selectedRegion && (
               <>
+                {/* Trend classes are rates of a water level, in the region's length unit: water table elevation only */}
                 <button
                   onClick={analyzeTrends}
+                  disabled={selectedDataType !== 'wte'}
                   className={`rfs-btn icon ${showTrends ? 'active' : ''}`}
-                  data-tip="Analyze Trends"
+                  data-tip={selectedDataType === 'wte' ? 'Analyze Trends' : 'Analyze Trends works on water table elevation'}
                   aria-label="Analyze Trends"
                   aria-pressed={showTrends}
                 >
@@ -1261,16 +1363,6 @@ const App: React.FC = () => {
                 )}
               </>
             )}
-            {selectedAquifer && (
-              <button
-                onClick={() => unlessSample('build a raster from it', () => setRasterDialogOpen(true))}
-                className="rfs-btn icon"
-                data-tip="Spatial Analysis"
-                aria-label="Spatial Analysis"
-              >
-                <Grid3x3 size={20} className="text-[#34d399]" />
-              </button>
-            )}
             {selectedAquifer && selectedDataType === 'wte' && (
               <button
                 onClick={handleOpenImputationWizard}
@@ -1279,6 +1371,16 @@ const App: React.FC = () => {
                 aria-label="Impute Gaps"
               >
                 <Wand2 size={20} className="text-[#fbbf24]" />
+              </button>
+            )}
+            {selectedAquifer && (
+              <button
+                onClick={() => unlessSample('build a raster from it', () => setRasterDialogOpen(true))}
+                className="rfs-btn icon"
+                data-tip="Spatial Analysis"
+                aria-label="Spatial Analysis"
+              >
+                <Grid3x3 size={20} className="text-[#34d399]" />
               </button>
             )}
           </div>
@@ -1298,6 +1400,7 @@ const App: React.FC = () => {
               selectedWells={selectedWells}
               selectedDataType={selectedDataType}
               wellColors={showTrends ? trendColors : null}
+              modelWellStatus={modelWellStatus}
               aquiferColors={showTrends && !selectedAquifer ? aquiferTrendColors : null}
               wellTimeRanges={wellTimeRanges}
               onRegionClick={(r) => {
@@ -1328,7 +1431,7 @@ const App: React.FC = () => {
             />
             {/* Well legend — shown when aquifer selected, wells visible, and trends not active */}
             {selectedAquifer && showWellsOnMap && !(showTrends && (trendColors || aquiferTrendColors)) && (
-              <div className="rfs-card absolute top-20 left-2 z-[90] p-3" style={{ width: '180px' }}>
+              <div className="rfs-card absolute top-[124px] left-2 z-[90] p-3" style={{ width: '180px' }}>
                 <div className="text-xs font-semibold text-[var(--text)] mb-2">Wells</div>
                 {wellTimeRanges ? (
                   <>
@@ -1340,6 +1443,15 @@ const App: React.FC = () => {
                       <span className="inline-block w-3 h-3 rounded-full flex-shrink-0" style={{ backgroundColor: '#4b5563' }} />
                       <span className="text-xs text-[var(--text-dim)]">Inactive</span>
                     </div>
+                  </>
+                ) : modelWellStatus ? (
+                  <>
+                    {([['mc-lnn', 'Filled by MC+LNN'], ['simple', 'PCHIP and held readings only'], ['none', 'Not in the model']] as const).map(([key, label]) => (
+                      <div key={key} className="flex items-center gap-2 py-0.5">
+                        <span className="inline-block w-3 h-3 rounded-full flex-shrink-0" style={{ backgroundColor: MODEL_WELL_COLORS[key] }} />
+                        <span className="text-xs text-[var(--text-dim)]">{label}</span>
+                      </div>
+                    ))}
                   </>
                 ) : (
                   <>
@@ -1362,13 +1474,18 @@ const App: React.FC = () => {
             {/* Trend legend */}
             {showTrends && (trendColors || aquiferTrendColors) && (() => {
               const isAquiferMode = !selectedAquifer && aquiferTrendColors !== null;
-              const activeColors = isAquiferMode ? aquiferTrendColors! : trendColors!;
+              // With an aquifer open, count its wells, the ones on the map; trendColors covers the whole region
+              const activeColors = isAquiferMode
+                ? Array.from(aquiferTrendColors!.values())
+                : selectedAquifer
+                  ? filteredWells.map(w => trendColors!.get(w.id) ?? INSUFFICIENT_COLOR)
+                  : Array.from(trendColors!.values());
               const unit = selectedRegion?.lengthUnit === 'm' ? 'm' : 'ft';
               const thresholds = isAquiferMode
                 ? (unit === 'm' ? AQUIFER_TREND_THRESHOLDS_M : AQUIFER_TREND_THRESHOLDS_FT)
                 : (unit === 'm' ? TREND_THRESHOLDS_M : TREND_THRESHOLDS_FT);
               return (
-                <div className="rfs-card absolute top-20 left-2 z-[90] p-3" style={{ width: '210px' }}>
+                <div className="rfs-card absolute top-[124px] left-2 z-[90] p-3" style={{ width: '210px' }}>
                   <div className="text-xs font-semibold text-[var(--text)] mb-0.5">
                     {isAquiferMode ? 'Aquifer Trend (median)' : 'Well Trend'} ({unit}/yr)
                   </div>
@@ -1376,7 +1493,7 @@ const App: React.FC = () => {
                     {thresholds.moderate} / {thresholds.extreme} {unit}/yr
                   </div>
                   {[...TREND_CATEGORIES].reverse().map(cat => {
-                    const count = Array.from(activeColors.values()).filter(c => c === cat.color).length;
+                    const count = activeColors.filter(c => c === cat.color).length;
                     return (
                       <div key={cat.label} className="flex items-center gap-2 py-0.5">
                         <span className="inline-block w-3 h-3 rounded-full flex-shrink-0" style={{ backgroundColor: cat.color }} />
@@ -1387,7 +1504,7 @@ const App: React.FC = () => {
                   <div className="flex items-center gap-2 py-0.5">
                     <span className="inline-block w-3 h-3 rounded-full flex-shrink-0" style={{ backgroundColor: INSUFFICIENT_COLOR }} />
                     <span className="text-xs text-slate-600">
-                      Insufficient data ({Array.from(activeColors.values()).filter(c => c === INSUFFICIENT_COLOR).length})
+                      Insufficient data ({activeColors.filter(c => c === INSUFFICIENT_COLOR).length})
                     </span>
                   </div>
                 </div>
@@ -1469,7 +1586,7 @@ const App: React.FC = () => {
                           onClick={() => setActiveTimeSeriesTab('rasterStats')}
                           className={`px-3 py-1 text-[11px] font-medium rounded-t border border-b-0 transition-colors ${
                             effectiveTab === 'rasterStats'
-                              ? 'bg-[var(--surface)] border-[var(--border)] text-[#c4b5fd]'
+                              ? 'bg-[var(--surface)] border-[var(--border)] text-[var(--raster)]'
                               : 'bg-[var(--bg)] text-[var(--text-faint)] border-transparent hover:text-[var(--text-dim)]'
                           }`}
                         >
@@ -1520,7 +1637,7 @@ const App: React.FC = () => {
                             Cross Section A–A'
                           </h3>
                           <span className="text-xs text-[var(--text-faint)]">
-                            ({crossSectionProfile.totalLength.toFixed(0)} {selectedRegion?.lengthUnit || 'ft'})
+                            ({crossSectionProfile.totalLength.toLocaleString(undefined, { maximumFractionDigits: 0 })} {selectedRegion?.lengthUnit || 'ft'})
                           </span>
                         </>
                       ) : rasterResult ? (
@@ -1549,7 +1666,7 @@ const App: React.FC = () => {
                               </label>
                             </>
                           )}
-                          {!(selectedModel && selectedWells.length === 1 && !showCombinedModel) && (
+                          {!(selectedModel && selectedWells.length === 1 && !showCombinedModel && modelWellHasEstimate) && (
                             <>
                               <label className="flex items-center gap-1.5 text-xs text-[var(--text-dim)] cursor-pointer select-none">
                                 <input type="checkbox" checked={showSmooth} onChange={(e) => setShowSmooth(e.target.checked)} className="rfs-check" />
@@ -1617,18 +1734,7 @@ const App: React.FC = () => {
                               disabled={storageCoeff <= 0.01}
                               className="w-5 h-5 flex items-center justify-center rounded font-bold text-xs bg-[var(--surface2)] text-[var(--text-dim)] hover:bg-[var(--border)] disabled:opacity-30 disabled:cursor-not-allowed"
                             >&minus;</button>
-                            <input
-                              type="number"
-                              value={storageCoeff}
-                              min={0.01}
-                              max={1}
-                              step={0.05}
-                              onChange={e => {
-                                const v = parseFloat(e.target.value);
-                                if (!isNaN(v) && v >= 0.01 && v <= 1) setStorageCoeff(+(v.toFixed(2)));
-                              }}
-                              className="rfs-field w-14 px-1 py-0.5 text-xs text-center"
-                            />
+                            <StorageCoeffInput value={storageCoeff} onChange={setStorageCoeff} />
                             <button
                               onClick={() => setStorageCoeff(Math.min(1, +(storageCoeff + 0.05).toFixed(2)))}
                               disabled={storageCoeff >= 1}
@@ -1659,7 +1765,7 @@ const App: React.FC = () => {
                                 const date = new Date(row.date).toISOString().slice(0, 10);
                                 const vals = allRasterResults.map((_, i) => {
                                   const v = row[`value_${i}`];
-                                  return v !== undefined ? (v as number).toFixed(2) : '';
+                                  return v !== undefined ? volumeForCsv(v as number) : '';
                                 });
                                 return [date, ...vals];
                               });
@@ -1685,8 +1791,23 @@ const App: React.FC = () => {
                           {activeDataType.unit === 'm' ? 'Meters' : activeDataType.unit === 'ft' ? 'Feet' : activeDataType.unit} ({activeDataType.code.toUpperCase()})
                         </div>
                       ) : (
-                        <div className="text-[10px] text-[var(--text-faint)]">
-                          <RasterFrame>{frame => frame?.date || ''}</RasterFrame>
+                        <div className="flex items-center gap-4">
+                          {effectiveTab === 'crossSection' && rasterResult?.dataType === 'wte' && (
+                            <>
+                              {showSectionGround && sectionGround?.key === sectionKey && (
+                                <span className="text-[10px] text-[var(--text-faint)]" title={sectionGround.source}>
+                                  {sectionGround.error ? 'Ground surface unavailable' : sectionGround.values ? '' : 'Loading ground surface…'}
+                                </span>
+                              )}
+                              <label className="flex items-center gap-1.5 text-xs text-[var(--text-dim)] cursor-pointer select-none" title="Show the ground surface elevation (GSE) along the line">
+                                <input type="checkbox" checked={showSectionGround} onChange={(e) => setShowSectionGround(e.target.checked)} className="rfs-check" />
+                                GSE
+                              </label>
+                            </>
+                          )}
+                          <div className="text-[10px] text-[var(--text-faint)]">
+                            <RasterFrame>{frame => frame?.date || ''}</RasterFrame>
+                          </div>
                         </div>
                       )}
                     </div>
@@ -1707,7 +1828,8 @@ const App: React.FC = () => {
                         model={selectedModel}
                         well={selectedWells[0]}
                         measurements={measurements}
-                        showCombined={showCombinedModel}
+                        showCombined={showCombinedModel || !modelWellHasEstimate}
+                        canToggleCombined={modelWellHasEstimate}
                         onToggleCombined={() => {
                           setShowCombinedModel(p => {
                             if (p) setShowSmooth(false); // reset smooth when switching to separated
@@ -1742,9 +1864,11 @@ const App: React.FC = () => {
                     ) : effectiveTab === 'rasterStats' && rasterResult?.stats ? (
                       <RasterFrame>{frame => (
                         <RasterStatsChart
+                          key={rasterResult.dataType === 'wte' ? 'levels' : 'quality'}
                           stats={rasterResult.stats!}
                           dataTypeName={activeDataType.name}
                           dataTypeUnit={activeDataType.unit}
+                          isWaterLevel={rasterResult.dataType === 'wte'}
                           referenceDate={frame?.dateTs}
                         />
                       )}</RasterFrame>
@@ -1754,21 +1878,26 @@ const App: React.FC = () => {
                           profile={crossSectionProfile}
                           frameIdx={crossSectionProfile.frameDates.indexOf(frame?.date || crossSectionProfile.frameDates[0])}
                           lengthUnit={selectedRegion?.lengthUnit || 'ft'}
+                          parameter={rasterResult && rasterResult.dataType !== 'wte' ? { name: activeDataType.name, unit: activeDataType.unit } : undefined}
+                          ground={showSectionGround && rasterResult?.dataType === 'wte' && sectionGround?.key === sectionKey ? sectionGround.values : undefined}
                         />
                       )}</RasterFrame>
                     ) : rasterResult && storageChartData.length > 0 && (
                       <RasterFrame>{frame => (
-                      <ResponsiveContainer width="100%" height="100%">
+                      <ResponsiveContainer width="100%" height="100%" onResize={(_, h) => setStorageChartH(h)}>
                         <LineChart data={storageChartData} margin={{ top: 5, right: 20, left: 10, bottom: 5 }}>
                           <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--chart-grid)" />
                           <XAxis
                             dataKey="date" type="number" domain={['dataMin', 'dataMax']}
-                            tickFormatter={(t: number) => new Date(t).getFullYear().toString()}
+                            ticks={yearTicks(storageChartData[0].date, storageChartData[storageChartData.length - 1].date)}
+                            tickFormatter={(t: number) => new Date(t).getUTCFullYear().toString()}
                             stroke="var(--chart-axis)" fontSize={10}
                           />
                           {/* Compact ticks (-1.5M) leave room for the unit label; the tooltip gives full values */}
                           <YAxis stroke="var(--chart-axis)" fontSize={10}
-                            tickFormatter={(v: number) => v.toLocaleString(undefined, { notation: 'compact', maximumFractionDigits: 1 })}
+                            domain={storageAxis?.domain}
+                            ticks={storageAxis?.ticks}
+                            tickFormatter={(v: number) => v.toLocaleString(undefined, { notation: 'compact', ...(Math.abs(v) < 10 ? { maximumSignificantDigits: 3 } : { maximumFractionDigits: 1 }) })}
                             label={allRasterResults.length === 1 ? { value: storageVolumeUnit, angle: -90, position: 'insideLeft', style: { textAnchor: 'middle', fill: 'var(--chart-text)', fontSize: 10 } } : undefined}
                           />
                           <Tooltip
@@ -1778,7 +1907,8 @@ const App: React.FC = () => {
                               if (items.length === 0) return null;
                               return (
                                 <div className="rfs-tip px-2 py-1.5 text-[10px]">
-                                  <div className="text-[var(--text-faint)] mb-1">{new Date(label as number).toLocaleDateString()}</div>
+                                  {/* The chart's dates are at midnight UTC */}
+                                  <div className="text-[var(--text-faint)] mb-1">{new Date(label as number).toLocaleDateString(undefined, { timeZone: 'UTC' })}</div>
                                   {items.map((p, i) => {
                                     const resultIdx = parseInt((p.dataKey as string).replace('value_', ''));
                                     const result = allRasterResults[resultIdx];
@@ -1790,7 +1920,7 @@ const App: React.FC = () => {
                                         )}
                                         <span className="text-[var(--text)] font-medium">
                                           {allRasterResults.length > 1 ? `${result.title}: ` : ''}
-                                          {(p.value as number)?.toLocaleString(undefined, { maximumFractionDigits: 1 })} {storageVolumeUnit}
+                                          {formatVolume(p.value as number)} {storageVolumeUnit}
                                         </span>
                                       </div>
                                     );
@@ -1845,6 +1975,18 @@ const App: React.FC = () => {
         />
       )}
 
+      {elevationsRegionId && (() => {
+        const r = regions.find(x => x.id === elevationsRegionId);
+        return r ? (
+          <MissingElevationsDialog
+            regionId={r.id}
+            regionName={r.name}
+            lengthUnit={r.lengthUnit}
+            onClose={() => setElevationsRegionId(null)}
+            onSaved={handleDataChanged}
+          />
+        ) : null;
+      })()}
       {copyPrompt && (
         <ConfirmDialog
           title="Sample Data is read-only"
@@ -1853,6 +1995,18 @@ const App: React.FC = () => {
           variant="info"
           onCancel={() => setCopyPrompt(null)}
           onConfirm={() => { const id = copyPrompt.regionId; setCopyPrompt(null); handleCopyToMyData(id); }}
+        />
+      )}
+
+      {oldModelNotice && (
+        <ConfirmDialog
+          title="Made with an older method"
+          message={`"${oldModelNotice.title}" was made by the ELM, which Impute Gaps no longer uses, so it can't be opened. Delete it and run Impute Gaps again. Maps made from it keep working.`}
+          confirmLabel="Delete model"
+          cancelLabel="Keep for now"
+          variant="danger"
+          onCancel={() => setOldModelNotice(null)}
+          onConfirm={() => { const m = oldModelNotice; setOldModelNotice(null); handleDeleteModel(m); }}
         />
       )}
 
@@ -1874,7 +2028,7 @@ const App: React.FC = () => {
           measurements={measurements}
           dataType={activeDataType}
           existingCodes={rasterMeta.filter(a => a.aquiferId === selectedAquifer.id && a.regionId === selectedAquifer.regionId && a.dataType === activeDataType.code).map(a => a.code)}
-          availableModels={modelMeta.filter(m => m.aquiferId === selectedAquifer.id && m.regionId === selectedAquifer.regionId)}
+          availableModels={modelMeta.filter(m => m.aquiferId === selectedAquifer.id && m.regionId === selectedAquifer.regionId && isCurrentModel(m))}
           onClose={() => setRasterDialogOpen(false)}
           onComplete={(result) => {
             setRasterResult(result);
@@ -1891,6 +2045,7 @@ const App: React.FC = () => {
               createdAt: result.createdAt,
               options: result.options,
               generatedAt: result.generatedAt,
+              colocated: result.colocated,
             }]);
             setRasterDialogOpen(false);
           }}
@@ -1905,7 +2060,6 @@ const App: React.FC = () => {
           wells={wells.filter(w => w.aquiferId === selectedAquifer.id && w.regionId === selectedAquifer.regionId)}
           measurements={measurements}
           existingModelCodes={modelMeta.filter(m => m.aquiferId === selectedAquifer.id && m.regionId === selectedAquifer.regionId).map(m => m.code)}
-          gldasDateRange={gldasDateRange}
           onClose={() => setImputationDialogOpen(false)}
           onComplete={(result) => {
             setSelectedModel(result);
@@ -1969,6 +2123,7 @@ const App: React.FC = () => {
               showGSE={showGSE && activeDataType.code === 'wte'}
               showTrendLine={showTrendLine}
               showSmooth={showSmooth}
+              usePCHIP={usePCHIP}
               smoothMonths={smoothMonths}
               dataType={activeDataType}
               lengthUnit={selectedRegion?.lengthUnit || 'ft'}

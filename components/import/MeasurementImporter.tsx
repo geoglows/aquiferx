@@ -1,11 +1,13 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { X, CheckCircle2, Loader2, AlertTriangle, Download, Upload, Calendar, MapPin, Wand2, BookOpen, FlaskConical } from 'lucide-react';
-import { processUploadedFile, UploadedFile, saveFiles, SaveFileEntry, parseDate, detectDateFormat, parseCSV, toCsv, WELLS_CSV_HEADERS, isInUS, assignWellToAquifer, DATE_FORMATS } from '../../services/importUtils';
-import { fetchUSGSMeasurements, validateUSGSMeasurements, USGSDataQualityReport, USGSMeasurement, USGSDataSpan, computeDataSpan, filterByDateRange, getUSGSApiKey, setUSGSApiKey } from '../../services/usgsApi';
+import { processUploadedFile, UploadedFile, saveFiles, SaveFileEntry, parseDate, detectDateFormat, parseCSV, toCsv, downloadCsv, WELLS_CSV_HEADERS, isInUS, assignWellToAquifer, aquifersContaining, DATE_FORMATS, cleanDepth } from '../../services/importUtils';
+import { PlacedWell } from '../../services/sharedLocations';
+import { fetchUSGSMeasurements, validateUSGSMeasurements, USGSDataQualityReport, USGS_REPORT_HEADERS, usgsReportRow, USGSMeasurement, USGSDataSpan, computeDataSpan, filterByDateRange, getUSGSApiKey, setUSGSApiKey } from '../../services/usgsApi';
 import { loadCatalog } from '../../services/catalog';
 import { compareNames } from '../../utils/strings';
+import { hasGse } from '../../utils/geo';
 import {
-  MeasurementRow, MEASUREMENT_CSV_HEADERS,
+  MeasurementRow, MEASUREMENT_CSV_HEADERS, ImportReportRow, IMPORT_REPORT_HEADERS,
   buildMeasurementRows, dedupMeasurements, mergeAppend, mergeFullRefresh,
 } from '../../services/measurementImport';
 import CatalogBrowser from '../CatalogBrowser';
@@ -32,10 +34,12 @@ import {
   fetchWqpStations,
   fetchWqpResults,
   dedupWqpResults,
+  WQP_REPORT_HEADERS,
   buildCharacteristicMap,
   WqpQueryParams,
   WqpCounts,
   WqpDataQualityReport,
+  WqpStation,
 } from '../../services/wqpApi';
 
 interface MeasurementImporterProps {
@@ -70,6 +74,8 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
   const [file, setFile] = useState<UploadedFile | null>(null);
   const [showMapper, setShowMapper] = useState(false);
   const [dateFormat, setDateFormat] = useState('iso');
+  // The format as the menu writes it, such as DD/MM/YYYY
+  const dateFormatLabel = (DATE_FORMATS.find(f => f.value === dateFormat)?.label ?? dateFormat).split(' (')[0];
   const [existingMode, setExistingMode] = useState<ExistingMode>('add');
   const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState('');
@@ -106,10 +112,13 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
   const [rawUSGSMeasurements, setRawUSGSMeasurements] = useState<USGSMeasurement[]>([]);
 
   // Phase 3: smart well discovery + column detection
-  // Does the CSV carry per-row well names or coordinates? Set from the
-  // detected columns on upload (and on with no wells yet, to bootstrap
-  // them); the column box has a checkbox to change it.
+  // Does the file give well locations as well as measurements, so that new
+  // wells can be made from it? A first guess is set on upload (on with no wells
+  // yet, or with latitude and longitude columns); the Columns box has a
+  // checkbox to change it.
   const [hasWellColumns, setHasWellColumns] = useState(existingWellCount === 0);
+  // Without locations, the one column that says which well a row is for
+  const [matchBy, setMatchBy] = useState<'id' | 'name'>('id');
   // CRS picker (managed via useCrsPicker; see below where the hook is called)
   const [existingWellsFull, setExistingWellsFull] = useState<ExistingWell[]>([]);
   const [aquifersGeojson, setAquifersGeojson] = useState<any>(null);
@@ -133,6 +142,8 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
   const [wqpIsCounting, setWqpIsCounting] = useState(false);
   const [wqpIsDownloading, setWqpIsDownloading] = useState(false);
   const [wqpQualityReport, setWqpQualityReport] = useState<WqpDataQualityReport | null>(null);
+  // Stations inside more than one aquifer's outline, left out with their results
+  const [wqpAmbiguous, setWqpAmbiguous] = useState<{ station: WqpStation; aquiferIds: string[] }[]>([]);
   const [showWqpPicker, setShowWqpPicker] = useState(false);
   const [wqpScope, setWqpScope] = useState<'region' | 'aquifer'>('region');
   const [wqpScopeAquiferId, setWqpScopeAquiferId] = useState('');
@@ -152,6 +163,19 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
     skippedRows: number;
     duplicatesCollapsed: number;
     duplicateStrategyUsed: DuplicateStrategy;
+    /** New wells not made because they fall outside every aquifer */
+    wellsOutside: number;
+    skippedNonNumeric: number;
+    nonNumericExamples: string[];
+    /** Values whose date could not be read in the chosen format */
+    skippedBadDate: number;
+    badDateExamples: string[];
+    skippedNoGse: number;
+    /** Measurements for a well and date the region already had: skipped (Add new only) or overwritten (Add and update) */
+    existingSkipped: number;
+    existingUpdated: number;
+    /** Every row counted above, for the downloadable report */
+    report: ImportReportRow[];
   }
   const [importSummary, setImportSummary] = useState<ImportSummary | null>(null);
 
@@ -257,22 +281,33 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
 
   const hasExistingData = selectedTypes.some(code => (existingCounts[code] || 0) > 0);
 
-  // Well ID is required for the legacy strict-matching case. When the
-  // toggle "file includes well locations" is on, we run the smart-matching
-  // pipeline and at least one of {well_id, well_name, lat+long} suffices.
-  const wellIdRequired = dataSource !== 'upload' || (existingWellCount > 0 && !hasWellColumns);
-  const smartFields = dataSource === 'upload' && hasWellColumns
+  // Names match nothing when the region's wells have none
+  const regionHasNames = existingWellsFull.some(w => w.well_name.trim() !== '');
+  const byName = dataSource === 'upload' && !hasWellColumns && matchBy === 'name' && regionHasNames;
+  // The columns in use for finding a row's well. A column can be guessed and
+  // then not be on show, and must not take part then.
+  const wellCols = useMemo<Record<string, string | undefined>>(() => {
+    const m = file?.mapping ?? {};
+    if (dataSource !== 'upload' || hasWellColumns) {
+      return { well_id: m['well_id'], well_name: m['well_name'], lat: m['lat'], long: m['long'], well_depth: m['well_depth'] };
+    }
+    return byName ? { well_name: m['well_name'] } : { well_id: m['well_id'] };
+  }, [file?.mapping, dataSource, hasWellColumns, byName]);
+  const wellFields = hasWellColumns
     ? [
+        { key: 'well_id', label: 'Well ID', required: false },
         { key: 'well_name', label: 'Well Name', required: false },
-        { key: 'lat', label: 'Latitude', required: false },
-        { key: 'long', label: 'Longitude', required: false },
+        { key: 'lat', label: 'Latitude', required: true },
+        { key: 'long', label: 'Longitude', required: true },
+        { key: 'well_depth', label: 'Well depth', required: false },
       ]
-    : [];
+    : byName
+      ? [{ key: 'well_name', label: 'Well Name', required: true }]
+      : [{ key: 'well_id', label: 'Well ID', required: true }];
   // Structural fields only — no Value field. Data columns (including WTE)
   // are handled by the detection panel below the file chooser.
   const fieldDefs = [
-    { key: 'well_id', label: 'Well ID', required: wellIdRequired },
-    ...smartFields,
+    ...wellFields,
     { key: 'date', label: 'Date', required: true },
     ...(!singleUnit && aquiferAssignment === 'csv-field'
       ? [{ key: 'aquifer_id', label: 'Aquifer ID', required: false }] : []),
@@ -288,8 +323,9 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
       setMatchSummary(null);
       setHasWellColumns(
         existingWellCount === 0 ||
-        !!uploaded.mapping['well_name'] || (!!uploaded.mapping['lat'] && !!uploaded.mapping['long'])
+        (!!uploaded.mapping['lat'] && !!uploaded.mapping['long'])
       );
+      setMatchBy(!uploaded.mapping['well_id'] && uploaded.mapping['well_name'] ? 'name' : 'id');
 
       if (uploaded.mapping['date'] && Array.isArray(uploaded.data)) {
         const detected = detectDateFormat(uploaded.data as Record<string, string>[], uploaded.mapping['date']);
@@ -364,7 +400,7 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
   };
 
   // Handle Target dropdown change. The value encodes kind + code:
-  //   "catalog:nitrate", "existingCustom:bod5", "new"
+  //   "catalog:nitrate", "existingCustom:tce", "new"
   const setMappingTarget = (column: string, value: string) => {
     setColumnMappings(prev => prev.map(m => {
       if (m.column !== column) return m;
@@ -493,6 +529,9 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
   const updateMapping = (key: string, value: string) => {
     if (!file) return;
     setFile({ ...file, mapping: { ...file.mapping, [key]: value } });
+    if (key === 'date' && value && Array.isArray(file.data)) {
+      setDateFormat(detectDateFormat(file.data as Record<string, string>[], value));
+    }
   };
 
   // Build an UploadedFile from validated USGS measurements.
@@ -503,8 +542,8 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
   const buildUSGSFile = (measurements: USGSMeasurement[], label: string) => {
     const rows: { well_id: string; date: string; value: string; aquifer_id: string }[] = [];
     for (const m of measurements) {
-      const gse = wellGseMap[m.siteId] || 0;
-      if (gse <= 0) continue;
+      const gse = wellGseMap[m.siteId];
+      if (!hasGse(gse)) continue;
       rows.push({
         well_id: m.siteId,
         date: m.date,
@@ -584,11 +623,15 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
       // Drop records whose well has no usable GSE — depth-to-water can't be
       // converted to an elevation without it, and storing the raw depth
       // would silently mix units within one series
-      const measurements = validated.filter(m => (wellGseMap[m.siteId] || 0) > 0);
+      const measurements = validated.filter(m => hasGse(wellGseMap[m.siteId]));
       const noGseCount = validated.length - measurements.length;
       if (noGseCount > 0) {
+        report.kept -= noGseCount;
         report.dropped.count += noGseCount;
         report.dropped.details.push(`${noGseCount} record(s) from wells without a ground surface elevation (cannot convert depth to water table elevation)`);
+        for (const m of validated) {
+          if (!hasGse(wellGseMap[m.siteId])) report.rows.push(usgsReportRow(m, 'No ground surface elevation'));
+        }
       }
 
       // Surface batches that failed to download — previously these were
@@ -696,7 +739,7 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
   // mapping editor.
   const buildWqpFile = (
     deduped: { siteId: string; date: string; characteristicName: string; value: number }[],
-    stationMap: Map<string, { lat: number; lng: number; name: string }>,
+    stationMap: Map<string, { lat: number; lng: number; name: string; depth: string }>,
     selectedCodes: string[]
   ) => {
     if (!catalog) return;
@@ -722,6 +765,7 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
           well_name: station?.name || '',
           lat: station ? String(station.lat) : '',
           long: station ? String(station.lng) : '',
+          well_depth: station?.depth || '',
           date: r.date,
         };
         grouped.set(key, row);
@@ -730,7 +774,7 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
     }
 
     const rows = Array.from(grouped.values());
-    const columns = ['well_id', 'well_name', 'lat', 'long', 'date', ...selectedCodes];
+    const columns = ['well_id', 'well_name', 'lat', 'long', 'well_depth', 'date', ...selectedCodes];
 
     setFile({
       name: 'WQP Download',
@@ -741,6 +785,7 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
         well_name: 'well_name',
         lat: 'lat',
         long: 'long',
+        well_depth: 'well_depth',
         date: 'date',
       },
       type: 'csv',
@@ -812,15 +857,28 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
       // expects results inside the actual aquifer polygons. Drop
       // stations outside the chosen polygon(s); cascade the drop to
       // their results.
-      const stationMap = new Map<string, { lat: number; lng: number; name: string }>();
+      // A station's well depth, in feet below land surface, goes into a new
+      // well in the region's unit
+      const stationMap = new Map<string, { lat: number; lng: number; name: string; depth: string }>();
+      const depthInUnit = (ft?: number) => ft == null ? ''
+        : String(lengthUnit === 'ft' ? ft : Math.round(ft * 0.3048 * 100) / 100);
       let droppedStations = 0;
+      // A station inside more than one aquifer's outline (aquifers that share
+      // an outline keep deep and shallow wells apart) can't be told which it
+      // is in: it is left out with its results and listed, unless it is a
+      // well the region already has, which its results match by ID
+      const regionIds = new Set<string>();
+      for (const w of existingWellsFull) { regionIds.add(w.well_id); regionIds.add(w.well_id.replace(/^USGS-/, '')); }
+      const inRegion = (id: string) => regionIds.has(id) || regionIds.has(id.replace(/^USGS-/, ''));
+      const ambiguous: { station: WqpStation; aquiferIds: string[] }[] = [];
       for (const s of stations) {
         if (aquifersGeojson) {
-          const aq = assignWellToAquifer(s.lat, s.lng, aquifersGeojson);
-          if (!aq) { droppedStations++; continue; }
-          if (wqpScope === 'aquifer' && aq !== wqpScopeAquiferId) { droppedStations++; continue; }
+          const ins = aquifersContaining(s.lat, s.lng, aquifersGeojson);
+          if (ins.length === 0) { droppedStations++; continue; }
+          if (wqpScope === 'aquifer' && !ins.includes(wqpScopeAquiferId)) { droppedStations++; continue; }
+          if (ins.length > 1 && !inRegion(s.siteId)) { ambiguous.push({ station: s, aquiferIds: ins }); continue; }
         }
-        stationMap.set(s.siteId, { lat: s.lat, lng: s.lng, name: s.siteName });
+        stationMap.set(s.siteId, { lat: s.lat, lng: s.lng, name: s.siteName, depth: depthInUnit(s.depthFt) });
       }
       const inScopeResults = results.filter(r => stationMap.has(r.siteId));
 
@@ -830,6 +888,7 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
       if (droppedStations > 0) {
         report.details.unshift(`${droppedStations} station${droppedStations === 1 ? '' : 's'} dropped — outside aquifer polygon${wqpScope === 'aquifer' ? '' : 's'}`);
       }
+      setWqpAmbiguous(ambiguous);
       setWqpQualityReport(report);
 
       buildWqpFile(kept, stationMap, wqpSelectedCodes);
@@ -843,8 +902,8 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
   // reference so the hook's preview only refreshes when the CSV changes.
   const crsSamples = useMemo<SampleCoord[]>(() => {
     if (!file) return [];
-    const latCol = file.mapping['lat'];
-    const longCol = file.mapping['long'];
+    const latCol = wellCols.lat;
+    const longCol = wellCols.long;
     if (!latCol || !longCol) return [];
     const out: SampleCoord[] = [];
     for (const r of file.data as Record<string, string>[]) {
@@ -854,7 +913,7 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
       if (out.length >= 5) break;
     }
     return out;
-  }, [file?.mapping, file?.data]);
+  }, [wellCols, file?.data]);
 
   const crs = useCrsPicker({
     regionBounds,
@@ -892,10 +951,7 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
   const buildSourceWells = () => {
     if (!file) return [];
     const rows = file.data as Record<string, string>[];
-    const wellIdCol = file.mapping['well_id'];
-    const wellNameCol = file.mapping['well_name'];
-    const latCol = file.mapping['lat'];
-    const longCol = file.mapping['long'];
+    const { well_id: wellIdCol, well_name: wellNameCol, lat: latCol, long: longCol } = wellCols;
     const seen = new Map<string, { sourceIndex: number; wellId?: string; wellName?: string; lat?: number; lng?: number }>();
     rows.forEach((r, i) => {
       const wellId = wellIdCol ? (r[wellIdCol] || '').trim() : '';
@@ -921,7 +977,7 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
     setIsMatching(true);
     try {
       const sources = buildSourceWells();
-      const results = matchWells(sources, existingWellsFull, { proximityMeters });
+      const results = matchWells(sources, existingWellsFull, { proximityMeters, idOnly: dataSource === 'wqp' });
       setMatchResults(results);
       setMatchSummary(summarizeMatches(results));
     } finally {
@@ -931,25 +987,23 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
 
   // Reset match results whenever the identity columns change so stale
   // matches from a previous mapping aren't reused.
-  const identitySignature = `${file?.mapping['well_id'] || ''}|${file?.mapping['well_name'] || ''}|${file?.mapping['lat'] || ''}|${file?.mapping['long'] || ''}`;
+  const identitySignature = `${wellCols.well_id || ''}|${wellCols.well_name || ''}|${wellCols.lat || ''}|${wellCols.long || ''}`;
   useEffect(() => {
     setMatchResults(null);
     setMatchSummary(null);
   }, [identitySignature]);
 
-  // Auto-run matching once the user has mapped at least one smart column
-  // and confirmed the file. Without this, the save flow would silently
-  // drop every row because it depends on the match results to resolve
-  // row identities (well_id / name / coords → existing or new well).
+  // Auto-run matching once the columns it needs are chosen. Without this, the
+  // save flow would silently drop every row because it depends on the match
+  // results to resolve row identities (name / coords → existing or new well).
+  // Matching by ID alone needs none: the save goes by the IDs.
+  const matchReady = !!file && (byName ? !!wellCols.well_name : !!(wellCols.lat && wellCols.long));
   useEffect(() => {
-    if (!file || !hasWellColumns || showMapper) return;
+    if (!matchReady || showMapper) return;
     if (isMatching || matchResults) return;
-    // At least one identity column must be mapped
-    const hasSmart = !!(file.mapping['lat'] || file.mapping['long'] || file.mapping['well_name']);
-    if (!hasSmart) return;
     runWellMatching();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [file, hasWellColumns, showMapper, matchResults, isMatching, existingWellsFull.length]);
+  }, [file, matchReady, identitySignature, showMapper, matchResults, isMatching, existingWellsFull.length]);
 
   // Toggle rejection of a single proximity match (user wants it treated as new)
   const toggleRejectMatch = (sourceIndex: number) => {
@@ -986,16 +1040,43 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
     }
   };
 
+  // With aquifers that share an outline (deep and shallow wells kept
+  // apart), a file's new well inside more than one can't be placed by its
+  // location: the file is refused
+  const ambiguousNewWells = useMemo(() => {
+    const out: PlacedWell[] = [];
+    if (!matchResults || dataSource !== 'upload' || singleUnit || !aquifersGeojson) return out;
+    for (const r of matchResults) {
+      if (!(r.kind === 'new' || r.rejected)) continue;
+      const { lat, lng, wellId, wellName } = r.sourceRow;
+      if (lat === undefined || lng === undefined) continue;
+      if (aquifersContaining(lat, lng, aquifersGeojson).length < 2) continue;
+      out.push({
+        id: wellId || wellName || `${lat.toFixed(5)}, ${lng.toFixed(5)}`, name: wellName || '', lat, lng,
+        aquiferId: '', row: r.sourceRow.sourceIndex + 2,
+      });
+    }
+    return out;
+  }, [matchResults, dataSource, singleUnit, aquifersGeojson]);
+
+  const measRefused = ambiguousNewWells.length > 0;
+
+  const downloadAmbiguousList = () => {
+    const rows = ambiguousNewWells.map(w => ({
+      aquifer_ids: aquifersContaining(w.lat, w.lng, aquifersGeojson).join('; '),
+      well_id: w.id, well_name: w.name, latitude: String(w.lat), longitude: String(w.lng),
+      row: w.row != null ? String(w.row) : '',
+    }));
+    downloadCsv(`wells-to-fix-${regionId}.csv`, ['aquifer_ids', 'well_id', 'well_name', 'latitude', 'longitude', 'row'], rows);
+  };
+
   const doSave = async () => {
     if (!file) return;
     setIsSaving(true);
     setError('');
     try {
       const allRows = file.data as Record<string, string>[];
-      const wellIdCol = file.mapping['well_id'];
-      const wellNameCol = file.mapping['well_name'];
-      const latCol = file.mapping['lat'];
-      const longCol = file.mapping['long'];
+      const { well_id: wellIdCol, well_name: wellNameCol, lat: latCol, long: longCol } = wellCols;
       const dateCol = file.mapping['date'];
 
       // --- Well resolution: build a per-row wellId that accounts for match
@@ -1013,9 +1094,23 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
         return wellIdentityKey(id, name, lat, lng);
       };
 
+      // A new well's depth: the first row of that well with one
+      const depthCol = wellCols.well_depth;
+      const depthByKey = new Map<string, string>();
+      if (depthCol) {
+        for (const r of file.data as Record<string, string>[]) {
+          const key = rowIdentityKey(r);
+          const d = cleanDepth(r[depthCol]);
+          if (key && d && !depthByKey.has(key)) depthByKey.set(key, d);
+        }
+      }
+
       // Compose identityKey → final wellId (and track aquifer lookup)
       const identityToWellId = new Map<string, string>();
       const newWellRecords: ExistingWell[] = [];
+      let wellsOutside = 0;
+      // The identity keys of new wells left out for falling outside every aquifer
+      const outsideKeys = new Set<string>();
       const takenIds = new Set<string>(existingWellsFull.map(w => w.well_id));
 
       if (matchResults && matchResults.length > 0) {
@@ -1030,7 +1125,17 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
 
         // Collect new wells (kind='new' or rejected proximity) and
         // create aqx- records for them
-        const newRows = matchResults.filter(r => (r.kind === 'new' || r.rejected) && r.sourceRow.lat !== undefined && r.sourceRow.lng !== undefined);
+        // In a region with aquifers, a new well outside all of them would be
+        // saved but never shown: leave it out, and its rows with it
+        const candidates = matchResults.filter(r => (r.kind === 'new' || r.rejected) && r.sourceRow.lat !== undefined && r.sourceRow.lng !== undefined);
+        const aquiferOf = (r: MatchResult): string => singleUnit
+          ? '0'
+          : (aquifersGeojson ? (assignWellToAquifer(r.sourceRow.lat!, r.sourceRow.lng!, aquifersGeojson) || '') : '');
+        const newRows = candidates.filter(r => singleUnit || !aquifersGeojson || aquiferOf(r) !== '');
+        wellsOutside = candidates.length - newRows.length;
+        for (const r of candidates) {
+          if (!newRows.includes(r)) outsideKeys.add(wellIdentityKey(r.sourceRow.wellId || '', r.sourceRow.wellName || '', r.sourceRow.lat, r.sourceRow.lng));
+        }
         if (newRows.length > 0) {
           const gseInput = newRows.map((r, i) => ({
             id: `__new_${i}`,
@@ -1045,11 +1150,12 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
 
           newRows.forEach((r, i) => {
             const srcKey = wellIdentityKey(r.sourceRow.wellId || '', r.sourceRow.wellName || '', r.sourceRow.lat, r.sourceRow.lng);
-            const aqx = generateAqxId(r.sourceRow.wellName || null, r.sourceRow.lat!, r.sourceRow.lng!, takenIds);
+            // The file's own well ID when it has one; an aqx- ID made from the
+            // name and location when it doesn't
+            const ownId = r.sourceRow.wellId && !takenIds.has(r.sourceRow.wellId) ? r.sourceRow.wellId : null;
+            const aqx = ownId ?? generateAqxId(r.sourceRow.wellName || null, r.sourceRow.lat!, r.sourceRow.lng!, takenIds);
             takenIds.add(aqx);
-            const aquiferId = singleUnit
-              ? '0'
-              : (aquifersGeojson ? (assignWellToAquifer(r.sourceRow.lat!, r.sourceRow.lng!, aquifersGeojson) || '') : '');
+            const aquiferId = aquiferOf(r);
             const elev = gse.values.get(`__new_${i}`) ?? 0;
             const rec: ExistingWell = {
               well_id: aqx,
@@ -1058,6 +1164,7 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
               lng: r.sourceRow.lng!,
               aquifer_id: aquiferId,
               gse: elev,
+              well_depth: depthByKey.get(srcKey) ?? '',
             };
             newWellRecords.push(rec);
             identityToWellId.set(srcKey, aqx);
@@ -1114,15 +1221,44 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
         }
       };
 
+      // --- The import report: every row left out or changed, with the row
+      // number a spreadsheet shows for it (the header is row 1; the parser
+      // drops blank lines, so a file with blank lines in it numbers off)
+      const report: ImportReportRow[] = [];
+      const fromFile = dataSource === 'upload';
+      const rowNumber = new Map<Record<string, string>, number>();
+      allRows.forEach((r, i) => rowNumber.set(r, i + 2));
+      const rowNo = (r: Record<string, string> | undefined) => fromFile && r ? String(rowNumber.get(r) ?? '') : '';
+      const wellNames = new Map<string, string>([
+        ...existingWellsFull.map(w => [w.well_id, w.well_name] as [string, string]),
+        ...newWellRecords.map(w => [w.well_id, w.well_name] as [string, string]),
+      ]);
+      const keptRows = new Set(rows);
+      for (const r of allRows) {
+        if (keptRows.has(r)) continue;
+        report.push({
+          issue: outsideKeys.has(rowIdentityKey(r)) ? 'Well outside every aquifer' : 'Well not found',
+          row: rowNo(r),
+          well_id: wellIdCol ? r[wellIdCol] || '' : '',
+          well_name: wellNameCol ? r[wellNameCol] || '' : '',
+          date: dateCol ? r[dateCol] || '' : '',
+          data_type: '', value: '', result: 'skipped',
+        });
+      }
+
       // Effective GSE lookup used by depth→elevation conversion (new wells
       // included)
       const effectiveGseMap: Record<string, number> = { ...wellGseMap };
-      for (const w of newWellRecords) if (w.gse) effectiveGseMap[w.well_id] = w.gse;
+      for (const w of newWellRecords) if (hasGse(w.gse)) effectiveGseMap[w.well_id] = w.gse;
 
       // Collect summary counts as we write each data file
       const summaryByType: Record<string, number> = {};
       const typeNames: Record<string, string> = {};
       let totalDupsCollapsed = 0;
+      let skippedNonNumeric = 0, skippedBadDate = 0, skippedNoGse = 0;
+      let existingSkipped = 0, existingUpdated = 0;
+      const nonNumericExamples: string[] = [];
+      const badDateExamples: string[] = [];
 
       // One unified per-type pipeline for every source — the old separate
       // multi-type/single-type branches duplicated this logic and drifted
@@ -1136,7 +1272,7 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
         const valueCol = typeColumnMapping[typeCode] ?? file.mapping['value'];
         if (!valueCol) continue;
 
-        const built = buildMeasurementRows(rows, {
+        const { rows: built, skipped, sourceOf } = buildMeasurementRows(rows, {
           valueCol,
           dateCol,
           dateFormat,
@@ -1145,9 +1281,41 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
           resolveAquifer,
           gseOf: wid => effectiveGseMap[wid] || 0,
         });
+        skippedNonNumeric += skipped.nonNumeric;
+        skippedBadDate += skipped.badDate;
+        skippedNoGse += skipped.noGse;
+        for (const v of skipped.nonNumericExamples) {
+          if (nonNumericExamples.length < 3 && !nonNumericExamples.includes(v)) nonNumericExamples.push(v);
+        }
+        for (const v of skipped.badDateExamples) {
+          if (badDateExamples.length < 3 && !badDateExamples.includes(v)) badDateExamples.push(v);
+        }
         const deduped = dedupMeasurements(built, duplicateStrategy);
         totalDupsCollapsed += deduped.collapsed;
         let processed = deduped.rows;
+
+        const typeName = dataTypes.find(d => d.code === typeCode)?.name
+          || (typeCode === 'wte' ? 'Water Table Elevation' : '')
+          || catalog?.parameters[typeCode]?.name
+          || newCustomTypesToAdd.find(d => d.code === typeCode)?.name
+          || typeCode;
+        const reportRow = (issue: string, source: Record<string, string> | undefined, wellId: string, date: string, value: string, result: string): ImportReportRow => ({
+          issue, row: rowNo(source), well_id: wellId, well_name: wellNames.get(wellId) || '', date,
+          data_type: typeName, value, result,
+        });
+        for (const x of skipped.nonNumericRows) {
+          report.push(reportRow('Not a number', x.source, x.wellId, x.source[dateCol] || '', x.value, 'skipped'));
+        }
+        for (const x of skipped.badDateRows) {
+          report.push(reportRow('Date not read', x.source, x.wellId, x.source[dateCol] || '', x.value, 'skipped'));
+        }
+        for (const x of skipped.noGseRows) {
+          report.push(reportRow('Depth with no ground surface elevation', x.source, x.wellId, x.source[dateCol] || '', x.value, 'skipped'));
+        }
+        for (const g of deduped.groups) {
+          const result = duplicateStrategy === 'maximum' ? `kept the largest, ${g.value}` : `averaged to ${g.value}`;
+          for (const m of g.rows) report.push(reportRow('Same well and date', sourceOf.get(m), m.well_id, m.date, m.value, result));
+        }
 
         // Skip writing anything for this type if the CSV contributed no
         // rows — don't leave behind empty header-only files or phantom
@@ -1158,8 +1326,8 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
         // Capture the number of new rows for this type before merge so the
         // summary can show what the user's CSV contributed
         summaryByType[typeCode] = processed.length;
-        const effectiveType = dataTypes.find(d => d.code === typeCode);
-        typeNames[typeCode] = effectiveType?.name || typeCode;
+        // A type new to the region isn't in dataTypes yet
+        typeNames[typeCode] = typeName;
 
         // Merged saves carry an optimistic-lock precondition; a replace,
         // which overwrites on purpose, doesn't.
@@ -1169,6 +1337,24 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
           const merged = await mergeTypeWithExisting(typeCode, processed, mergeMode);
           processed = merged.rows;
           precondition = { ifVersion: merged.ifVersion, mustNotExist: merged.mustNotExist };
+          if (merged.overlaps.length > 0) {
+            // A collapsed row stands for its group: report the first of them
+            const firstSource = new Map<string, Record<string, string>>();
+            for (const b of built) {
+              const k = `${b.well_id}|${b.date}`;
+              if (!firstSource.has(k)) firstSource.set(k, sourceOf.get(b)!);
+            }
+            for (const o of merged.overlaps) {
+              report.push(reportRow('Already in the region', firstSource.get(`${o.row.well_id}|${o.row.date}`), o.row.well_id, o.row.date, o.row.value,
+                mergeMode === 'append' ? `skipped; the region keeps ${o.old}` : `replaced ${o.old}`));
+            }
+            if (mergeMode === 'append') {
+              existingSkipped += merged.overlaps.length;
+              summaryByType[typeCode] -= merged.overlaps.length;
+            } else {
+              existingUpdated += merged.overlaps.length;
+            }
+          }
         }
 
         filesToSave.push({
@@ -1182,9 +1368,13 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
       // of writing bogus wells.csv / region.json updates and an empty summary
       const hasDataFiles = filesToSave.some(f => /\/data_.+\.csv$/.test(f.path));
       if (!hasDataFiles) {
-        setError(
-          `No measurements were imported. All ${allRows.length} rows were skipped because they could not be resolved to a well. Check your column mapping and that the "Match wells" step found matches.`
-        );
+        const reasons = [
+          rows.length < allRows.length && `${allRows.length - rows.length} rows have no well that could be found (check the column mapping and the well matching)`,
+          skippedNonNumeric > 0 && `${skippedNonNumeric} values are not numbers, such as ${nonNumericExamples.map(v => `"${v}"`).join(', ')}`,
+          skippedBadDate > 0 && `${skippedBadDate} values have a date that can't be read as ${dateFormatLabel}${badDateExamples.length ? `, such as ${badDateExamples.map(v => `"${v}"`).join(', ')}` : ''} (check the Date Format)`,
+          skippedNoGse > 0 && `${skippedNoGse} depths belong to wells with no ground surface elevation`,
+        ].filter(Boolean);
+        setError(`No measurements were imported: ${reasons.length ? reasons.join('; ') : 'the file has no values in the chosen columns'}.`);
         setIsSaving(false);
         return;
       }
@@ -1209,6 +1399,7 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
           lat: String(w.lat),
           long: String(w.lng),
           gse: String(w.gse ?? ''),
+          well_depth: w.well_depth ?? '',
           aquifer_id: w.aquifer_id,
           aquifer_name: aquiferNameById.get(w.aquifer_id) || '',
         }));
@@ -1238,9 +1429,18 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
         wellsMatchedByProximity: matchSummary?.byProximity || 0,
         measurementsByType: summaryByType,
         typeNames,
-        skippedRows: Math.max(0, allRows.length - rows.length),
+        skippedRows: report.filter(r => r.issue === 'Well not found').length,
         duplicatesCollapsed: totalDupsCollapsed,
         duplicateStrategyUsed: duplicateStrategy,
+        wellsOutside,
+        skippedNonNumeric,
+        nonNumericExamples,
+        skippedBadDate,
+        badDateExamples,
+        skippedNoGse,
+        existingSkipped,
+        existingUpdated,
+        report,
       };
       setImportSummary(summary);
     } catch (err) {
@@ -1258,21 +1458,28 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
     typeCode: string,
     newRows: MeasurementRow[],
     mode: 'append' | 'full-refresh'
-  ): Promise<{ rows: MeasurementRow[]; ifVersion?: number; mustNotExist?: boolean }> => {
+  ): Promise<{ rows: MeasurementRow[]; ifVersion?: number; mustNotExist?: boolean; overlaps: { row: MeasurementRow; old: string }[] }> => {
     try {
       const file = await readFile(`${regionId}/data_${typeCode}.csv`);
       if (file) {
         const { rows: existingRows } = parseCSV(file.text);
+        // New rows for a well and date the region already has: skipped by
+        // append, overwritten by full refresh
+        const existingValue = new Map(existingRows.map(r => [`${r.well_id}|${r.date}`, r.value]));
+        const overlaps = newRows
+          .filter(r => existingValue.has(`${r.well_id}|${r.date}`))
+          .map(r => ({ row: r, old: existingValue.get(`${r.well_id}|${r.date}`)! }));
         return {
           rows: mode === 'append'
             ? mergeAppend(existingRows, newRows)
             : mergeFullRefresh(existingRows, newRows),
           ifVersion: file.version,
+          overlaps,
         };
       }
-      return { rows: newRows, mustNotExist: true };
+      return { rows: newRows, mustNotExist: true, overlaps: [] };
     } catch {
-      return { rows: newRows };
+      return { rows: newRows, overlaps: [] };
     }
   };
 
@@ -1295,11 +1502,16 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
   const unmatchedInfo = useMemo(() => {
     if (!file) return null;
     const rows = file.data as Record<string, string>[];
-    const wellIdCol = file.mapping['well_id'];
+    const wellIdCol = byName ? wellCols.well_name : wellCols.well_id;
     if (!wellIdCol || rows.length === 0) return null;
+    if (byName && !matchResults) return null;
 
-    const knownWellIds = new Set(Object.keys(wellAquiferMap));
-    if (knownWellIds.size === 0) return null;
+    // By name, the names that matched a well; otherwise the region's well IDs
+    const knownWellIds = new Set(byName
+      ? matchResults!.filter(r => r.resolvedWellId).map(r => r.sourceRow.wellName || '')
+      : Object.keys(wellAquiferMap));
+    // With no wells yet, the file's locations make them
+    if (!byName && knownWellIds.size === 0 && (dataSource !== 'upload' || hasWellColumns)) return null;
 
     // If matching ran, consider wells resolved via match results (existing + new) as "known"
     const resolvedFromMatch = new Set<string>();
@@ -1316,7 +1528,7 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
     let matchedCount = 0;
 
     for (const row of rows) {
-      const wellId = row[wellIdCol];
+      const wellId = (row[wellIdCol] || '').trim();
       if (!wellId) continue;
       if (knownWellIds.has(wellId) || resolvedFromMatch.has(wellId)) {
         matchedCount++;
@@ -1333,9 +1545,7 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
       unmatchedCount,
       matchedCount,
     };
-  }, [file, wellAquiferMap, matchResults]);
-
-  const hasSmartColumns = !!(file && (file.mapping['lat'] || file.mapping['long'] || file.mapping['well_name']));
+  }, [file, wellAquiferMap, matchResults, wellCols, byName, dataSource, hasWellColumns]);
 
   // Pre-save duplicate detection: scan the loaded CSV for rows that share
   // the same well identity + date. Shown as an info banner with the strategy
@@ -1344,8 +1554,7 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
     if (!file || dataSource !== 'upload') return null;
     const rows = file.data as Record<string, string>[];
     const dateCol = file.mapping['date'];
-    const wellIdCol = file.mapping['well_id'];
-    const wellNameCol = file.mapping['well_name'];
+    const { well_id: wellIdCol, well_name: wellNameCol } = wellCols;
     if (!dateCol) return null;
     // Use the same identity key as doSave so the counts match reality
     const counts = new Map<string, number>();
@@ -1372,24 +1581,39 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
     }
     if (duplicateGroups === 0) return null;
     return { duplicateGroups, extraRows };
+  }, [file, dataSource, dateFormat, wellCols]);
+  // Dates in the file that the chosen format can't read: their rows are
+  // skipped at save, so say so while the format can still be changed
+  const unreadDates = useMemo(() => {
+    if (!file || dataSource !== 'upload') return null;
+    const dateCol = file.mapping['date'];
+    if (!dateCol) return null;
+    let count = 0;
+    const examples: string[] = [];
+    for (const r of file.data as Record<string, string>[]) {
+      const raw = (r[dateCol] || '').trim();
+      if (!raw || parseDate(raw, dateFormat)) continue;
+      count++;
+      if (examples.length < 3 && !examples.includes(raw)) examples.push(raw);
+    }
+    return count > 0 ? { count, examples } : null;
   }, [file, dataSource, dateFormat]);
   const hasMatchResults = !!matchResults && matchResults.length > 0;
-  const isBootstrap = existingWellCount === 0;
 
-  // Row identity: legacy flow needs a well_id column; smart flow accepts
-  // any of well_id / well_name / (lat + long).
-  const hasRowIdentity = !!file && (
-    !!file.mapping['well_id'] ||
-    (hasWellColumns && (!!file.mapping['well_name'] || (!!file.mapping['lat'] && !!file.mapping['long'])))
-  );
+  // The columns that find each row's well: the locations when the file gives
+  // them, and otherwise the well ID or name
+  const hasRowIdentity = dataSource === 'upload' && hasWellColumns
+    ? !!(wellCols.lat && wellCols.long)
+    : !!(byName ? wellCols.well_name : wellCols.well_id);
 
   const isReady = file && file.mapping['date'] &&
-    (hasRowIdentity || hasMatchResults || isBootstrap) &&
+    hasRowIdentity &&
+    (!matchReady || hasMatchResults) &&
     selectedTypes.length > 0 &&
     selectedTypes.every(code => typeColumnMapping[code]) &&
     (singleUnit || aquiferAssignment !== 'single' || selectedAquiferId) &&
-    (!unmatchedInfo || unmatchedInfo.matchedCount > 0 || hasMatchResults) &&
-    !hasMappingErrors;
+    (!unmatchedInfo || unmatchedInfo.matchedCount > 0 || (hasMatchResults && !byName)) &&
+    !hasMappingErrors && !measRefused;
 
   // Post-save summary panel — rendered instead of the form once the save
   // succeeds. User dismisses with "Done" which fires onComplete to refresh
@@ -1456,12 +1680,70 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
             </p>
           )}
 
-          {importSummary.skippedRows > 0 && (
-            <p className="text-xs text-amber-700 mb-4">
+          {importSummary.wellsOutside > 0 && (
+            <p className="text-xs text-amber-700 mb-2">
               <AlertTriangle size={12} className="inline mr-1" />
-              {importSummary.skippedRows.toLocaleString()} row{importSummary.skippedRows !== 1 ? 's' : ''} skipped (unmatched or missing identity)
+              {importSummary.wellsOutside.toLocaleString()} new well{importSummary.wellsOutside !== 1 ? 's' : ''} not added because{' '}
+              {importSummary.wellsOutside !== 1 ? 'they fall' : 'it falls'} outside every aquifer
             </p>
           )}
+          {importSummary.skippedRows > 0 && (
+            <p className="text-xs text-amber-700 mb-2">
+              <AlertTriangle size={12} className="inline mr-1" />
+              {importSummary.skippedRows.toLocaleString()} row{importSummary.skippedRows !== 1 ? 's' : ''} skipped because their well could not be found
+            </p>
+          )}
+          {importSummary.skippedNonNumeric > 0 && (
+            <p className="text-xs text-amber-700 mb-2">
+              <AlertTriangle size={12} className="inline mr-1" />
+              {importSummary.skippedNonNumeric.toLocaleString()} value{importSummary.skippedNonNumeric !== 1 ? 's' : ''} skipped because{' '}
+              {importSummary.skippedNonNumeric !== 1 ? 'they are' : 'it is'} not a number, such as{' '}
+              {importSummary.nonNumericExamples.map(v => `"${v}"`).join(', ')}
+            </p>
+          )}
+          {importSummary.skippedBadDate > 0 && (
+            <p className="text-xs text-amber-700 mb-2">
+              <AlertTriangle size={12} className="inline mr-1" />
+              {importSummary.skippedBadDate.toLocaleString()} value{importSummary.skippedBadDate !== 1 ? 's' : ''} skipped because{' '}
+              {importSummary.skippedBadDate !== 1 ? 'their dates' : 'its date'} could not be read
+              {importSummary.badDateExamples.length > 0 && <>, such as {importSummary.badDateExamples.map(v => `"${v}"`).join(', ')}</>}
+            </p>
+          )}
+          {importSummary.skippedNoGse > 0 && (
+            <p className="text-xs text-amber-700 mb-2">
+              <AlertTriangle size={12} className="inline mr-1" />
+              {importSummary.skippedNoGse.toLocaleString()} depth{importSummary.skippedNoGse !== 1 ? 's' : ''} to water skipped because the well has no ground surface elevation to convert {importSummary.skippedNoGse !== 1 ? 'them' : 'it'} with
+            </p>
+          )}
+          {importSummary.existingSkipped > 0 && (
+            <p className="text-xs text-amber-700 mb-2">
+              <AlertTriangle size={12} className="inline mr-1" />
+              {importSummary.existingSkipped.toLocaleString()} measurement{importSummary.existingSkipped !== 1 ? 's' : ''} skipped because the region already has one for that well and date
+            </p>
+          )}
+          {importSummary.existingUpdated > 0 && (
+            <p className="text-xs text-slate-600 mb-2">
+              {importSummary.existingUpdated.toLocaleString()} measurement{importSummary.existingUpdated !== 1 ? 's' : ''} already in the region updated with the file's value{importSummary.existingUpdated !== 1 ? 's' : ''}
+            </p>
+          )}
+          {importSummary.report.length > 0 && (
+            <button
+              onClick={() => {
+                const blob = new Blob([toCsv(IMPORT_REPORT_HEADERS, importSummary.report)], { type: 'text/csv' });
+                const a = document.createElement('a');
+                a.href = URL.createObjectURL(blob);
+                a.download = `import-report-${regionId}.csv`;
+                a.click();
+                setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+              }}
+              title="A CSV with a line for each of these rows: its row in the file, well, date, value and what happened to it"
+              className="flex items-center gap-1.5 text-xs font-medium text-blue-600 hover:text-blue-800 hover:underline mb-2"
+            >
+              <Download size={13} />
+              Download the details, row by row (CSV)
+            </button>
+          )}
+          <div className="mb-2" />
 
           <div className="flex justify-end">
             <button onClick={onComplete} className="px-6 py-2 bg-blue-600 text-white rounded-lg font-medium text-sm hover:bg-blue-700">
@@ -1821,12 +2103,19 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
                 onChange={e => { setHasWellColumns(e.target.checked); setMatchResults(null); setMatchSummary(null); }}
                 className="mt-0.5 text-blue-600 rounded"
               />
-              <span className="text-xs text-slate-600">
-                <span className="font-medium text-slate-700">The file has well names or coordinates.</span>{' '}
-                Rows are matched to wells by ID, name or location, and new wells are made for coordinates that
-                match none. {hasWellColumns ? 'Turn off if the file only has well IDs.' : 'Turn on to choose those columns below.'}
-              </span>
+              <span className="text-sm text-slate-700">File includes both well locations and measurements</span>
             </label>
+            {!hasWellColumns && regionHasNames && (
+              <div className="flex items-center gap-4 mb-3 text-sm text-slate-700">
+                <span className="font-medium">Match wells by:</span>
+                {(['id', 'name'] as const).map(m => (
+                  <label key={m} className="flex items-center gap-1.5 cursor-pointer">
+                    <input type="radio" name="match-by" checked={matchBy === m} onChange={() => setMatchBy(m)} className="text-blue-600" />
+                    {m === 'id' ? 'ID' : 'Name'}
+                  </label>
+                ))}
+              </div>
+            )}
             <div className="space-y-3">
               {fieldDefs.map(col => (
                 <div key={col.key} className="flex items-center space-x-3">
@@ -1862,19 +2151,30 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
                   </select>
                 </div>
               )}
+              {unreadDates && (
+                <p className="text-xs text-amber-700 flex items-start gap-1">
+                  <AlertTriangle size={12} className="mt-0.5 shrink-0" />
+                  <span>
+                    {unreadDates.count.toLocaleString()} date{unreadDates.count !== 1 ? 's' : ''} can't be read as {dateFormatLabel}, such as{' '}
+                    {unreadDates.examples.map(v => `"${v}"`).join(', ')}. {unreadDates.count !== 1 ? 'Their rows' : 'Its row'} will be skipped.
+                  </span>
+                </p>
+              )}
             </div>
           </div>
         )}
 
         {/* Smart well matching panel — only when lat/lng are mapped */}
-        {file && (dataSource === 'upload' || dataSource === 'wqp') && hasSmartColumns && (
+        {file && (dataSource === 'upload' || dataSource === 'wqp') && !!(wellCols.lat && wellCols.long) && (
           <div className="mb-4 p-4 bg-sky-50 border border-sky-200 rounded-lg">
             <div className="flex items-center gap-2 mb-2">
               <MapPin size={14} className="text-sky-600" />
               <span className="text-sm font-medium text-sky-800">Well matching</span>
             </div>
             <p className="text-xs text-sky-700 mb-3">
-              Match source rows to existing wells by ID, name, or proximity. Unmatched rows with coordinates become new wells.
+              {dataSource === 'wqp'
+                ? 'Stations match wells already in the region by ID (a USGS- ID also matches the same site number without the prefix). Other stations become new wells.'
+                : 'Match source rows to existing wells by ID, name, or proximity. Unmatched rows with coordinates become new wells.'}
             </p>
 
             {/* Coordinate reference system picker */}
@@ -1883,15 +2183,17 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
             </div>
 
             <div className="flex items-center gap-2 mb-3">
-              <label className="text-xs text-slate-600">Proximity threshold (m):</label>
-              <input
-                type="number"
-                value={proximityMeters}
-                min={1}
-                max={5000}
-                onChange={e => setProximityMeters(Math.max(1, parseInt(e.target.value || '100', 10)))}
-                className="w-20 px-2 py-1 border border-sky-200 rounded text-xs"
-              />
+              {dataSource === 'upload' && (<>
+                <label className="text-xs text-slate-600">Proximity threshold (m):</label>
+                <input
+                  type="number"
+                  value={proximityMeters}
+                  min={1}
+                  max={5000}
+                  onChange={e => setProximityMeters(Math.max(1, parseInt(e.target.value || '100', 10)))}
+                  className="w-20 px-2 py-1 border border-sky-200 rounded text-xs"
+                />
+              </>)}
               <button
                 onClick={runWellMatching}
                 disabled={isMatching}
@@ -1903,10 +2205,12 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
             </div>
             {matchSummary && (
               <div className="space-y-2">
-                <div className="grid grid-cols-5 gap-1 text-center text-xs">
+                <div className={`grid ${dataSource === 'wqp' ? 'grid-cols-3' : 'grid-cols-5'} gap-1 text-center text-xs`}>
                   <div className="p-1.5 bg-white rounded border border-slate-200"><div className="font-bold text-slate-800">{matchSummary.byId}</div><div className="text-[10px] text-slate-500">by ID</div></div>
-                  <div className="p-1.5 bg-white rounded border border-slate-200"><div className="font-bold text-slate-800">{matchSummary.byName}</div><div className="text-[10px] text-slate-500">by name</div></div>
-                  <div className="p-1.5 bg-white rounded border border-slate-200"><div className="font-bold text-slate-800">{matchSummary.byProximity}</div><div className="text-[10px] text-slate-500">by proximity</div></div>
+                  {dataSource === 'upload' && (<>
+                    <div className="p-1.5 bg-white rounded border border-slate-200"><div className="font-bold text-slate-800">{matchSummary.byName}</div><div className="text-[10px] text-slate-500">by name</div></div>
+                    <div className="p-1.5 bg-white rounded border border-slate-200"><div className="font-bold text-slate-800">{matchSummary.byProximity}</div><div className="text-[10px] text-slate-500">by proximity</div></div>
+                  </>)}
                   <div className="p-1.5 bg-white rounded border border-slate-200"><div className="font-bold text-green-700">{matchSummary.newWells}</div><div className="text-[10px] text-slate-500">new</div></div>
                   <div className="p-1.5 bg-white rounded border border-slate-200"><div className={`font-bold ${matchSummary.unmatched > 0 ? 'text-red-600' : 'text-slate-400'}`}>{matchSummary.unmatched}</div><div className="text-[10px] text-slate-500">unmatched</div></div>
                 </div>
@@ -1914,7 +2218,7 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
                   <details className="text-xs">
                     <summary className="cursor-pointer text-sky-700 hover:text-sky-800">Review proximity matches ({matchResults.filter(r => r.kind === 'proximity' && !r.rejected).length})</summary>
                     <p className="mt-2 text-[11px] text-slate-500">
-                      Each row below shows a {dataSource === 'wqp' ? 'WQP station' : 'source well from your CSV'} that was auto-matched to an existing well based on location. If a match looks wrong, click <span className="font-medium text-red-600">Reject</span> to create a new well instead.
+                      Each row below shows a source well from your CSV that was auto-matched to an existing well based on location. If a match looks wrong, click <span className="font-medium text-red-600">Reject</span> to create a new well instead.
                     </p>
                     <div className="mt-2 space-y-1 max-h-40 overflow-y-auto">
                       {matchResults.filter(r => r.kind === 'proximity' && !r.rejected).map(r => (
@@ -1940,6 +2244,21 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
                     <Loader2 size={10} className="animate-spin" />
                     Fetching elevation for new wells ({newWellsGseProgress.done}/{newWellsGseProgress.total})
                   </p>
+                )}
+                {measRefused && (
+                  <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-800 space-y-2">
+                    <p className="flex items-start gap-2">
+                      <AlertTriangle size={14} className="shrink-0 mt-0.5" />
+                      <span>
+                        {ambiguousNewWells.length} new well{ambiguousNewWells.length === 1 ? ' falls' : 's fall'} inside
+                        more than one aquifer's outline, so the import can't tell which aquifer {ambiguousNewWells.length === 1 ? 'it is' : 'they are'} in.
+                        Add {ambiguousNewWells.length === 1 ? 'it' : 'them'} with Add Wells and an Aquifer ID column first.
+                      </span>
+                    </p>
+                    <button onClick={downloadAmbiguousList} className="flex items-center gap-1.5 font-medium text-blue-700 hover:text-blue-900 hover:underline">
+                      <Download size={13} /> Download the list of wells (CSV)
+                    </button>
+                  </div>
                 )}
               </div>
             )}
@@ -1978,7 +2297,8 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
                   : m.target.kind === 'existingCustom'
                     ? `existingCustom:${m.target.code}`
                     : 'new';
-                const unitMismatch = m.target.kind === 'catalog' && m.headerUnit && resolved && m.headerUnit.toLowerCase() !== resolved.unit.toLowerCase();
+                const unitKey = (u: string) => u.toLowerCase().replace(/[µμ]/g, 'u').replace(/\s+/g, '');
+                const unitMismatch = m.target.kind === 'catalog' && m.headerUnit && resolved && unitKey(m.headerUnit) !== unitKey(resolved.unit);
                 const err = mappingErrors[m.column];
                 return (
                   <div key={m.column} className={`p-2 rounded border ${m.include ? 'border-indigo-200 bg-white' : 'border-slate-200 bg-slate-50 opacity-70'}`}>
@@ -2038,14 +2358,14 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
                             value={m.target.code}
                             onChange={e => updateNewCustom(m.column, 'code', e.target.value)}
                             className="flex-1 px-2 py-0.5 border border-slate-300 rounded font-mono"
-                            placeholder="e.g. bod5"
+                            placeholder="e.g. tce"
                           />
                           <label className="text-slate-500 w-8">Name</label>
                           <input
                             value={m.target.name}
                             onChange={e => updateNewCustom(m.column, 'name', e.target.value)}
                             className="flex-1 px-2 py-0.5 border border-slate-300 rounded"
-                            placeholder="e.g. BOD5"
+                            placeholder="e.g. Trichloroethylene"
                           />
                           <label className="text-slate-500 w-8">Unit</label>
                           <input
@@ -2096,7 +2416,7 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
                     {unmatchedInfo.unmatchedCount} measurement{unmatchedInfo.unmatchedCount !== 1 ? 's' : ''} from {unmatchedInfo.unmatchedWellIds.length} well{unmatchedInfo.unmatchedWellIds.length !== 1 ? 's' : ''} not found in wells.csv
                   </p>
                   <p className="text-xs text-amber-700 mt-1">
-                    Unmatched well IDs: {unmatchedInfo.unmatchedWellIds.slice(0, 5).join(', ')}
+                    Unmatched well {byName ? 'names' : 'IDs'}: {unmatchedInfo.unmatchedWellIds.slice(0, 5).join(', ')}
                     {unmatchedInfo.unmatchedWellIds.length > 5 && ` and ${unmatchedInfo.unmatchedWellIds.length - 5} more`}
                   </p>
                   {unmatchedInfo.matchedCount > 0 ? (
@@ -2149,13 +2469,44 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
         )}
 
         {/* WQP Data Quality Report */}
+        {dataSource === 'wqp' && wqpAmbiguous.length > 0 && (
+          <div className="mb-4 p-3 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-900 space-y-2">
+            <p className="flex items-start gap-2">
+              <AlertTriangle size={14} className="shrink-0 mt-0.5" />
+              <span>
+                {wqpAmbiguous.length} station{wqpAmbiguous.length === 1 ? ' falls' : 's fall'} inside more than one aquifer's
+                outline, so {wqpAmbiguous.length === 1 ? 'its aquifer' : 'their aquifers'} can't be told from the location,
+                and {wqpAmbiguous.length === 1 ? 'it is' : 'they are'} left out with {wqpAmbiguous.length === 1 ? 'its' : 'their'} results.
+                The list has each well's depth and an empty aquifer_id column: fill it in, add the wells with Add Wells and the
+                aquifer_id column, and download again.
+              </span>
+            </p>
+            <button
+              onClick={() => downloadCsv(`stations-in-two-aquifers-${regionId}.csv`,
+                ['well_id', 'well_name', 'lat', 'long', 'well_depth', 'aquifer_id', 'aquifers_here'],
+                wqpAmbiguous.map(({ station: s, aquiferIds }) => ({
+                  well_id: s.siteId, well_name: s.siteName, lat: String(s.lat), long: String(s.lng),
+                  well_depth: s.depthFt == null ? '' : String(lengthUnit === 'ft' ? s.depthFt : Math.round(s.depthFt * 0.3048 * 100) / 100),
+                  aquifer_id: '', aquifers_here: aquiferIds.join('; '),
+                })))}
+              className="flex items-center gap-1.5 font-medium text-blue-700 hover:text-blue-900 hover:underline">
+              <Download size={13} /> Download the list of wells (CSV)
+            </button>
+          </div>
+        )}
         {wqpQualityReport && dataSource === 'wqp' && (
           <div className="mb-4 p-3 bg-slate-50 border border-slate-200 rounded-lg text-xs">
             <div className="font-medium text-slate-700 mb-1">WQP cleanup</div>
             <div className="text-slate-600 space-y-0.5">
               <div>{wqpQualityReport.totalRaw.toLocaleString()} raw rows → {wqpQualityReport.kept.toLocaleString()} kept</div>
+              {wqpQualityReport.droppedNonNumeric > 0 && (
+                <div>{wqpQualityReport.droppedNonNumeric.toLocaleString()} dropped — no numeric value (blank, or text such as &lt;0.05)</div>
+              )}
               {wqpQualityReport.droppedFractionMismatch > 0 && (
                 <div>{wqpQualityReport.droppedFractionMismatch.toLocaleString()} dropped — sample fraction didn't match catalog preference</div>
+              )}
+              {wqpQualityReport.droppedUnits > 0 && (
+                <div>{wqpQualityReport.droppedUnits.toLocaleString()} dropped — unit could not be converted to the catalog's</div>
               )}
               {wqpQualityReport.droppedDuplicates > 0 && (
                 <div>{wqpQualityReport.droppedDuplicates.toLocaleString()} duplicates collapsed (same site + date + parameter)</div>
@@ -2167,6 +2518,16 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
                     {wqpQualityReport.details.map((d, i) => <li key={i}>{d}</li>)}
                   </ul>
                 </details>
+              )}
+              {wqpQualityReport.rows.length > 0 && (
+                <button
+                  onClick={() => downloadCsv(`wqp-report-${regionId}.csv`, WQP_REPORT_HEADERS, wqpQualityReport.rows)}
+                  title="A CSV with a line for each result that was dropped: the reason, well, date, parameter, value, unit and sample fraction"
+                  className="pt-1 flex items-center gap-1.5 font-medium text-blue-600 hover:text-blue-800 hover:underline"
+                >
+                  <Download size={13} />
+                  Download the details, row by row (CSV)
+                </button>
               )}
             </div>
           </div>
@@ -2217,6 +2578,16 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
             {qualityReport.fixed.count === 0 && qualityReport.dropped.count === 0 && (
               <p className="text-xs text-green-600">All records passed validation.</p>
             )}
+            {qualityReport.rows.length > 0 && (
+              <button
+                onClick={() => downloadCsv(`usgs-report-${regionId}.csv`, USGS_REPORT_HEADERS, qualityReport.rows)}
+                title="A CSV with a line for each measurement that was dropped or fixed: the reason, well, date, depth and what happened to it"
+                className="mt-3 flex items-center gap-1.5 text-xs font-medium text-blue-600 hover:text-blue-800 hover:underline"
+              >
+                <Download size={13} />
+                Download the details, row by row (CSV)
+              </button>
+            )}
           </div>
         )}
 
@@ -2226,8 +2597,8 @@ const MeasurementImporter: React.FC<MeasurementImporterProps> = ({
             <div className="flex items-center justify-between">
               <p className="text-xs text-amber-800">
                 <AlertTriangle size={12} className="inline mr-1 -mt-0.5" />
-                <span className="font-medium">{duplicateInfo.duplicateGroups}</span> well{duplicateInfo.duplicateGroups !== 1 ? 's have' : ' has'} multiple
-                samples on the same date (<span className="font-medium">{duplicateInfo.extraRows}</span> extra row{duplicateInfo.extraRows !== 1 ? 's' : ''}).
+                More than one sample for a well on the same date, on <span className="font-medium">{duplicateInfo.duplicateGroups}</span>{' '}
+                date{duplicateInfo.duplicateGroups !== 1 ? 's' : ''} (<span className="font-medium">{duplicateInfo.extraRows}</span> extra row{duplicateInfo.extraRows !== 1 ? 's' : ''}).
               </p>
               <select
                 value={duplicateStrategy}

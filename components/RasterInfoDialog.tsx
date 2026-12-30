@@ -1,6 +1,7 @@
 import React from 'react';
 import { X } from 'lucide-react';
 import { RasterAnalysisMeta } from '../types';
+import { KEEP_RULE_LABELS as PLACE_RULE_NAMES } from '../services/sharedLocations';
 
 interface RasterInfoDialogProps {
   meta: RasterAnalysisMeta;
@@ -43,9 +44,21 @@ const RasterInfoDialog: React.FC<RasterInfoDialogProps> = ({ meta, onClose }) =>
               <div className="space-y-0">
                 <div className={rowCls}><span className={labelCls}>Dates</span><span className={valueCls}>{opts.temporal.startDate} to {opts.temporal.endDate}</span></div>
                 <div className={rowCls}><span className={labelCls}>Interval</span><span className={valueCls}>{opts.temporal.interval}</span></div>
-                <div className={rowCls}><span className={labelCls}>Method</span><span className={valueCls}>{opts.temporal.method === 'pchip' ? 'PCHIP' : opts.temporal.method === 'linear' ? 'Linear' : `Moving Average (${opts.temporal.maWindow}mo)`}</span></div>
-                <div className={rowCls}><span className={labelCls}>Min Observations</span><span className={valueCls}>{opts.temporal.minObservations}</span></div>
-                <div className={rowCls}><span className={labelCls}>Min Time Span</span><span className={valueCls}>{opts.temporal.minTimeSpan} years</span></div>
+                <div className={rowCls}><span className={labelCls}>Data</span><span className={valueCls}>{opts.temporal.modelCode ? `Imputed Data (${opts.temporal.modelCode})` : 'Measurements'}</span></div>
+                <div className={rowCls}><span className={labelCls}>Method</span><span className={valueCls}>{
+                  opts.temporal.method === 'pchip' ? 'PCHIP'
+                    : opts.temporal.method === 'linear' ? 'Linear'
+                    : opts.temporal.method === 'model-direct' ? 'Direct'
+                    : opts.temporal.method === 'model' ? 'PCHIP of the monthly values'
+                    : `Moving Average (${opts.temporal.maWindow} months)`
+                }</span></div>
+                {!opts.temporal.modelCode && (
+                  <>
+                    <div className={rowCls}><span className={labelCls}>Min Observations</span><span className={valueCls}>{opts.temporal.minObservations}</span></div>
+                    <div className={rowCls}><span className={labelCls}>Min Time Span</span><span className={valueCls}>{opts.temporal.minTimeSpan} years</span></div>
+                    <div className={rowCls}><span className={labelCls}>First and last readings</span><span className={valueCls}>{opts.temporal.holdYears ? `held up to ${opts.temporal.holdYears} years` : 'not held'}</span></div>
+                  </>
+                )}
               </div>
             ) : (
               <div className="space-y-0">
@@ -63,6 +76,15 @@ const RasterInfoDialog: React.FC<RasterInfoDialogProps> = ({ meta, onClose }) =>
               <div className="space-y-0">
                 <div className={rowCls}><span className={labelCls}>Method</span><span className={valueCls}>{opts.spatial.method === 'kriging' ? 'Kriging' : 'IDW'}</span></div>
                 <div className={rowCls}><span className={labelCls}>Resolution</span><span className={valueCls}>{opts.spatial.resolution} cols</span></div>
+                {opts.places && (
+                  <>
+                    <div className={rowCls}><span className={labelCls}>Nested wells</span><span className={valueCls}>{opts.places.places} place{opts.places.places !== 1 ? 's' : ''} within {opts.places.meters} m, {opts.places.leftOut.length} well{opts.places.leftOut.length !== 1 ? 's' : ''} left out</span></div>
+                    <div className={rowCls}><span className={labelCls}>Kept at each</span><span className={valueCls}>{PLACE_RULE_NAMES[opts.places.rule]}{opts.places.byHand > 0 ? `; ${opts.places.byHand} picked by hand` : ''}</span></div>
+                  </>
+                )}
+                {meta.colocated && meta.colocated.places > 0 && (
+                  <div className={rowCls}><span className={labelCls}>Wells within {opts.places?.meters ?? 10} m</span><span className={valueCls}>{meta.colocated.wells} at {meta.colocated.places} place{meta.colocated.places !== 1 ? 's' : ''}, averaged</span></div>
+                )}
                 {opts.spatial.method === 'kriging' && (
                   <>
                     <div className={rowCls}><span className={labelCls}>Variogram</span><span className={valueCls}>{opts.spatial.kriging.variogramModel}</span></div>

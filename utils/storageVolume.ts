@@ -67,3 +67,14 @@ export function computeStorageChange(
 
   return series;
 }
+
+// A volume for the chart's tooltip: one decimal, or three significant digits when it is small, as it is with a confined
+// aquifer's storage coefficient or in km3
+export function formatVolume(v: number): string {
+  return v.toLocaleString(undefined, Math.abs(v) < 10 ? { maximumSignificantDigits: 3 } : { maximumFractionDigits: 1 });
+}
+
+// A volume for Export CSV: two decimals, or four significant digits when it is small
+export function volumeForCsv(v: number): string {
+  return v !== 0 && Math.abs(v) < 10 ? String(+v.toPrecision(4)) : v.toFixed(2);
+}

@@ -1,473 +1,286 @@
+// Impute Gaps: fill each well's water levels month by month (decisions 88a, 91a, 92b, 99a, 100a, 101b, 187a, 188a).
+//   inside a well's record   PCHIP across gaps under 6 months; MC+LNN across longer ones, where it can fill the well
+//   before / after it        the mean of MC+LNN's estimate and the first / last reading, in months when enough neighbours have
+//                            data; in other months the last such level is held (the reading itself if there is none). At most
+//                            holdYears beyond the record
+// Wells MC+LNN cannot fill (under 12 measured months, or no correlated neighbours) get PCHIP and the held readings only.
+//
+// The work is split in three: planImputation (the monthly matrix and one task per well, plus one per check),
+// the MC+LNN fills of those tasks (fillTask; analysisClient spreads them over workers), and assembleModel.
+
 import { saveFiles } from './dataStore';
 import {
   Aquifer, Region, Well, Measurement,
-  ImputationParams, ImputationDataRow, ImputationModelResult, ImputationWellMetrics,
+  ImputationParams, ImputationModelResult, ImputationWellMetrics, ImputationWellSeries, ImputationCheck,
 } from '../types';
-import { fetchGldasFeatures, GldasFeatures } from './gldasFetch';
-import { trainElm, predictElm } from './elm';
 import { interpolatePCHIP } from '../utils/interpolation';
 import { slugify } from '../utils/strings';
+import { checkWindow, summarizeChecks, CHECK_MIN_AFTER, CHECK_MIN_BEFORE, CHECK_MIN_SCORED } from '../utils/imputationSeries';
+import { Basin, fillTarget, prepareBasin, MIN_MATRIX_MONTHS, MIN_MEAS } from './mclnn/core';
 import { PipelineCancelledError } from './pipelineCancel';
 
 export interface ImputationPipelineInput {
   title: string;
-  startDate: string;
-  endDate: string;
-  gldasStartDate: string;  // full GLDAS feature range start (from fetchGldasDateRange)
-  gldasEndDate: string;    // full GLDAS feature range end
-  minSamples: number;
-  gapSize: number;    // days (Python default: 730)
-  padSize: number;    // days (Python default: 180)
-  hiddenUnits: number;
-  lambda: number;
-}
-
-function yieldToUI(): Promise<void> {
-  return new Promise(r => setTimeout(r, 0));
-}
-
-/**
- * Generate monthly date grid from startDate to endDate (inclusive), UTC-based.
- * Matches Python: pd.date_range(start, freq='1MS', end=end)
- */
-function generateMonthlyDates(startDate: string, endDate: string): string[] {
-  const start = new Date(startDate);
-  const end = new Date(endDate);
-  // An Invalid Date makes `d > end` always false — without this guard the
-  // loop below would never terminate
-  if (isNaN(start.getTime()) || isNaN(end.getTime())) {
-    throw new Error(`Invalid date range: "${startDate}" – "${endDate}"`);
-  }
-  const dates: string[] = [];
-  let year = start.getUTCFullYear();
-  let month = start.getUTCMonth();
-  const MAX_MONTHS = 10000; // backstop: ~833 years
-  for (let i = 0; i < MAX_MONTHS; i++) {
-    const d = new Date(Date.UTC(year, month, 1));
-    if (d > end) break;
-    dates.push(d.toISOString().slice(0, 10));
-    month++;
-    if (month > 11) { month = 0; year++; }
-  }
-  return dates;
+  minObservations: number;
+  minTimeSpan: number;  // years
+  holdYears: number;
+  check: boolean;
 }
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
+const MS_PER_YEAR = 365.25 * MS_PER_DAY;
+/** Gaps between readings this long or longer are MC+LNN's; shorter ones keep PCHIP (decision 92b) */
+export const MCLNN_GAP_DAYS = 183;
 
-/**
- * Run the full imputation pipeline.
- *
- * Matches the Python notebook flow:
- * 1. interp_well — PCHIP per well with gap/pad blanking
- * 2. Build combined dataframe (well PCHIP + GLDAS features)
- * 3. zscore_training_data — global z-score normalization
- * 4. Add year (min-max) and month (one-hot) features
- * 5. impute_data — per-well ELM training on ALL wells
- * 6. reverse_zscore_data — per-well denormalization
- */
-export async function runImputationPipeline(
-  input: ImputationPipelineInput,
-  aquifer: Aquifer,
-  region: Region,
-  wells: Well[],
-  measurements: Measurement[],
-  onLog: (msg: string) => void,
-  onProgress: (step: string, pct: number) => void,
-  isCancelled?: () => boolean,
-): Promise<ImputationModelResult> {
-  const { title, startDate, endDate, minSamples, gapSize, padSize, hiddenUnits, lambda } = input;
+interface Reading { ts: number; value: number }
 
-  // Yield point: lets the UI repaint AND aborts the pipeline when the
-  // user cancelled — without this the ELM training grinds on (and saves
-  // its model file) after the wizard closes
-  const tick = async () => {
-    if (isCancelled?.()) throw new PipelineCancelledError();
-    await yieldToUI();
-  };
+interface TargetPlan {
+  well: Well;
+  readings: Reading[];       // sorted, one per time (readings at the same time averaged)
+  row: number;               // the well's row in the MC+LNN matrix; -1 under MIN_MATRIX_MONTHS measured months
+  check?: { from: number; to: number; hiddenMonths: number[] };
+}
 
-  // Gap/pad are already in days (matching Python's gap_size=730, pad=180)
-  const gapSizeMs = gapSize * MS_PER_DAY;
-  const padSizeMs = padSize * MS_PER_DAY;
+/** One MC+LNN fill: matrix row `row` with the months `hidden` left out (a check), or none (the well's fill) */
+export interface FillTask { id: string; row: number; hidden: number[] }
+export interface FillResult {
+  inside: Float64Array; insideTest: Float64Array; outside: Float64Array | null; neighboursWithData: Uint8Array; neighbours: number;
+}
 
-  // ===== Step 1: Fetch GLDAS data (0-5%) =====
-  onProgress('Fetching GLDAS data...', 0);
-  onLog(`Fetching GLDAS soil moisture data for aquifer "${aquifer.name}"...`);
-  await tick();
+export interface ImputationPlan {
+  months: string[];          // the model's months, YYYY-MM-01
+  monthTs: number[];
+  calendarMonth: number[];   // 1-12
+  raw: Float64Array[];       // monthly means of the matrix wells (every aquifer well with MIN_MATRIX_MONTHS measured months)
+  targets: TargetPlan[];
+  tasks: FillTask[];
+  omitted: number;           // wells with readings that miss the two minimums
+}
 
-  let gldas: GldasFeatures;
-  try {
-    // Cache key must include the region — every single-unit region uses
-    // aquifer_id=0, so a bare aquifer id collides across regions
-    gldas = await fetchGldasFeatures(`${region.id}:${aquifer.id}`, aquifer.geojson, input.gldasStartDate, input.gldasEndDate);
-    onLog(`GLDAS data loaded: ${gldas.dates.length} monthly records, range ${gldas.dates[0]} to ${gldas.dates[gldas.dates.length - 1]}`);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    onLog(`ERROR: Failed to fetch GLDAS data: ${msg}`);
-    throw new Error(`GLDAS data fetch failed: ${msg}`);
+const isoDate = (ms: number) => new Date(ms).toISOString().slice(0, 10);
+
+/** The monthly matrix, the wells to fill, and the MC+LNN tasks */
+export function planImputation(input: ImputationPipelineInput, wells: Well[], measurements: Measurement[]): ImputationPlan {
+  const byWell = new Map<string, Map<number, number[]>>();
+  for (const m of measurements) {
+    if (m.dataType !== 'wte' || !Number.isFinite(m.value)) continue;
+    const ts = new Date(m.date).getTime();
+    if (isNaN(ts)) continue;
+    let w = byWell.get(m.wellId);
+    if (!w) byWell.set(m.wellId, w = new Map());
+    const list = w.get(ts);
+    if (list) list.push(m.value); else w.set(ts, [m.value]);
   }
-  onProgress('GLDAS data loaded', 5);
+  const readingsOf = (id: string): Reading[] => [...(byWell.get(id) ?? new Map<number, number[]>()).entries()]
+    .map(([ts, v]) => ({ ts, value: v.reduce((a, b) => a + b, 0) / v.length }))
+    .sort((a, b) => a.ts - b.ts);
 
-  // ===== Step 2: Prepare well data (5-10%) =====
-  onProgress('Preparing well data...', 5);
-  await tick();
+  const wellReadings = wells.map(w => ({ well: w, readings: readingsOf(w.id) })).filter(x => x.readings.length > 0);
+  if (wellReadings.length === 0) throw new Error('No wells of this aquifer have water level readings.');
 
-  const wteMeasurements = measurements.filter(m => m.dataType === 'wte');
-  const byWell = new Map<string, Measurement[]>();
-  for (const m of wteMeasurements) {
-    if (!byWell.has(m.wellId)) byWell.set(m.wellId, []);
-    byWell.get(m.wellId)!.push(m);
+  // The months from the aquifer's first reading to its last
+  let lo = Infinity, hi = -Infinity;
+  for (const { readings } of wellReadings) { lo = Math.min(lo, readings[0].ts); hi = Math.max(hi, readings[readings.length - 1].ts); }
+  const y0 = new Date(lo).getUTCFullYear(), m0 = new Date(lo).getUTCMonth();
+  const monthIndex = (ts: number) => { const d = new Date(ts); return (d.getUTCFullYear() - y0) * 12 + d.getUTCMonth() - m0; };
+  const T = monthIndex(hi) + 1;
+  const monthTs = Array.from({ length: T }, (_, t) => Date.UTC(y0, m0 + t, 1));
+  const months = monthTs.map(isoDate);
+  const calendarMonth = monthTs.map(ts => new Date(ts).getUTCMonth() + 1);
+
+  // The matrix: monthly means of every well with enough measured months, filled or not (they all serve as neighbours)
+  const raw: Float64Array[] = [];
+  const rowOf = new Map<string, number>();
+  for (const { well, readings } of wellReadings) {
+    const sum = new Map<number, [number, number]>();
+    for (const r of readings) {
+      const k = monthIndex(r.ts);
+      const s = sum.get(k);
+      if (s) { s[0] += r.value; s[1]++; } else sum.set(k, [r.value, 1]);
+    }
+    if (sum.size < MIN_MATRIX_MONTHS) continue;
+    const row = new Float64Array(T).fill(NaN);
+    for (const [k, [s, n]] of sum) row[k] = s / n;
+    rowOf.set(well.id, raw.length);
+    raw.push(row);
   }
 
-  // Filter wells by minSamples (matches Python: wells_df.dropna(thresh=min_samples, axis=1))
-  interface QualifiedWell {
-    well: Well;
-    sorted: { date: string; ts: number; value: number }[];
-  }
-  const qualifiedWells: QualifiedWell[] = [];
+  // The wells to fill: at least minObservations readings over at least minTimeSpan years (as Spatial Analysis)
+  const targets: TargetPlan[] = [];
   let omitted = 0;
-
-  for (const well of wells) {
-    const meas = byWell.get(well.id);
-    if (!meas || meas.length < minSamples) {
-      omitted++;
-      continue;
-    }
-    const sorted = [...meas]
-      .filter(m => !isNaN(new Date(m.date).getTime()))
-      .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime())
-      .map(m => ({ date: m.date, ts: new Date(m.date).getTime(), value: m.value }));
-    if (sorted.length < 2) {
-      omitted++;
-      continue;
-    }
-    qualifiedWells.push({ well, sorted });
-  }
-
-  onLog(`${qualifiedWells.length} wells qualified (>= ${minSamples} measurements), ${omitted} omitted`);
-
-  if (qualifiedWells.length === 0) {
-    throw new Error(`No wells have >= ${minSamples} measurements. Adjust min samples or date range.`);
-  }
-
-  onProgress('Well data prepared', 10);
-
-  // ===== Step 3: Generate monthly date grid from actual GLDAS feature dates =====
-  // Use the actual trimmed GLDAS dates (not WMS capabilities dates) to match Python
-  const gldasFeatureStart = gldas.dates[0];
-  const gldasFeatureEnd = gldas.dates[gldas.dates.length - 1];
-  const monthlyDates = generateMonthlyDates(gldasFeatureStart, gldasFeatureEnd);
-  const monthlyTimestamps = monthlyDates.map(d => new Date(d).getTime());
-  onLog(`Training date grid: ${monthlyDates.length} months from ${gldasFeatureStart} to ${gldasFeatureEnd}`);
-  onLog(`Output will be clipped to: ${startDate} to ${endDate}`);
-
-  // Build GLDAS lookup by date
-  const gldasByDate = new Map<string, number>();
-  for (let i = 0; i < gldas.dates.length; i++) {
-    gldasByDate.set(gldas.dates[i], i);
-  }
-
-  // ===== PHASE A: PCHIP interpolation for ALL wells =====
-  // Matches Python interp_well(wells_df, gap_size, pad, spacing)
-  onProgress('PCHIP interpolation...', 12);
-  await tick();
-
-  const wellPchip = new Map<string, (number | null)[]>();
-
-  for (const { well, sorted } of qualifiedWells) {
-    const measTimestamps = sorted.map(m => m.ts);
-    const measValues = sorted.map(m => m.value);
-    const firstMeasTs = measTimestamps[0];
-    const lastMeasTs = measTimestamps[measTimestamps.length - 1];
-
-    // PCHIP interpolate to monthly dates within [firstMeas, lastMeas)
-    // Python blanks index >= end_meas_date, so last measurement date is excluded
-    const pchipFull: (number | null)[] = new Array(monthlyDates.length).fill(null);
-    const inRangeIndices: number[] = [];
-    const inRangeTimestamps: number[] = [];
-    for (let i = 0; i < monthlyDates.length; i++) {
-      const ts = monthlyTimestamps[i];
-      if (ts >= firstMeasTs && ts < lastMeasTs) {
-        inRangeIndices.push(i);
-        inRangeTimestamps.push(ts);
+  for (const { well, readings } of wellReadings) {
+    const span = (readings[readings.length - 1].ts - readings[0].ts) / MS_PER_YEAR;
+    if (readings.length < Math.max(2, input.minObservations) || span < input.minTimeSpan) { omitted++; continue; }
+    const target: TargetPlan = { well, readings, row: rowOf.get(well.id) ?? -1 };
+    if (input.check && target.row >= 0) {
+      const { from, to } = checkWindow(readings.map(r => r.ts));
+      const before = readings.filter(r => r.ts <= from).length, after = readings.filter(r => r.ts >= to).length;
+      const hidden = readings.filter(r => r.ts > from && r.ts < to);
+      if (before >= CHECK_MIN_BEFORE && after >= CHECK_MIN_AFTER && hidden.length >= CHECK_MIN_SCORED) {
+        target.check = { from, to, hiddenMonths: [...new Set(hidden.map(r => monthIndex(r.ts)))] };
       }
     }
-
-    if (inRangeIndices.length > 0) {
-      const pchipValues = interpolatePCHIP(measTimestamps, measValues, inRangeTimestamps);
-      for (let j = 0; j < inRangeIndices.length; j++) {
-        pchipFull[inRangeIndices[j]] = pchipValues[j];
-      }
-    }
-
-    // Blank out interiors of large gaps, keeping pad at boundaries
-    // Matches Python: gap comparison in days, pad offsets from measurement dates
-    // Python: x_diff > gap_size (timedelta), start = meas[g-1] + timedelta(days=pad)
-    for (let i = 0; i < sorted.length - 1; i++) {
-      const gapMs = measTimestamps[i + 1] - measTimestamps[i];
-      if (gapMs > gapSizeMs) {
-        const padStartTs = measTimestamps[i] + padSizeMs;
-        const padEndTs = measTimestamps[i + 1] - padSizeMs;
-        // Python: interp_df[start:end] = np.nan (inclusive on both ends)
-        for (const idx of inRangeIndices) {
-          const ts = monthlyTimestamps[idx];
-          if (ts >= padStartTs && ts <= padEndTs) {
-            pchipFull[idx] = null;
-          }
-        }
-      }
-    }
-
-    wellPchip.set(well.id, pchipFull);
+    targets.push(target);
+  }
+  if (targets.length === 0) {
+    throw new Error(`No wells have ${input.minObservations} readings over ${input.minTimeSpan} years.`);
   }
 
-  // Second filter: drop wells with < minSamples non-NaN PCHIP values
-  // Matches Python: well_interp_df.dropna(thresh=min_samples, axis=1)
-  const activeWells: QualifiedWell[] = [];
-  for (const qw of qualifiedWells) {
-    const pchip = wellPchip.get(qw.well.id);
-    if (!pchip) continue;
-    const nonNullCount = pchip.filter(v => v !== null).length;
-    if (nonNullCount >= minSamples) {
-      activeWells.push(qw);
-    } else {
-      wellPchip.delete(qw.well.id);
-      onLog(`Well ${qw.well.name}: dropped after PCHIP (only ${nonNullCount} non-NaN values)`);
-    }
+  // Tasks, most measured months first (the slowest), so the workers finish together
+  const measured = (row: number) => raw[row].reduce((a, v) => a + (Number.isNaN(v) ? 0 : 1), 0);
+  const tasks: FillTask[] = [];
+  for (const t of [...targets].filter(t => t.row >= 0).sort((a, b) => measured(b.row) - measured(a.row))) {
+    if (measured(t.row) < MIN_MEAS) continue;
+    tasks.push({ id: `${t.well.id}|fill`, row: t.row, hidden: [] });
+    if (t.check) tasks.push({ id: `${t.well.id}|check`, row: t.row, hidden: t.check.hiddenMonths });
   }
+  return { months, monthTs, calendarMonth, raw, targets, tasks, omitted };
+}
 
-  onLog(`PCHIP interpolation complete: ${activeWells.length} wells retained`);
+/** The basin the fills share, built once per worker */
+export function basinOf(plan: Pick<ImputationPlan, 'raw' | 'calendarMonth'>): Basin {
+  return prepareBasin(plan.raw, plan.calendarMonth);
+}
 
-  // ===== PHASE B: Identify valid GLDAS rows =====
-  // Matches Python: combined_df.dropna(subset=names) — keep rows where GLDAS features are present
-  const validRowIndices: number[] = [];
-  for (let i = 0; i < monthlyDates.length; i++) {
-    if (gldasByDate.has(monthlyDates[i])) {
-      validRowIndices.push(i);
-    }
-  }
-  const nRows = validRowIndices.length;
-  onLog(`${nRows} valid GLDAS rows in date range`);
+/** One MC+LNN fill; null when MC+LNN cannot fill the well */
+export function fillTask(basin: Basin, task: FillTask): FillResult | null {
+  const series = Float64Array.from(basin.raw[task.row]);
+  for (const t of task.hidden) series[t] = NaN;
+  return fillTarget(basin, task.row, series);
+}
 
-  if (nRows === 0) {
-    throw new Error('No valid GLDAS data in the selected date range');
-  }
+/** Neighbours that must have data in a month for MC+LNN to be used there beyond a record (all of them, if a well has fewer) */
+const MIN_NEIGHBOURS_WITH_DATA = 5;
+const round = (v: number) => Math.round(v * 1000) / 1000;
+const rmseOf = (e: number[]) => Math.sqrt(e.reduce((a, x) => a + x * x, 0) / e.length);
 
-  // GLDAS feature arrays for valid rows
-  const gldasSoilw = validRowIndices.map(i => gldas.soilw[gldasByDate.get(monthlyDates[i])!]);
-  const gldasYr01 = validRowIndices.map(i => gldas.soilw_yr01[gldasByDate.get(monthlyDates[i])!]);
-  const gldasYr03 = validRowIndices.map(i => gldas.soilw_yr03[gldasByDate.get(monthlyDates[i])!]);
-  const gldasYr05 = validRowIndices.map(i => gldas.soilw_yr05[gldasByDate.get(monthlyDates[i])!]);
-  const gldasYr10 = validRowIndices.map(i => gldas.soilw_yr10[gldasByDate.get(monthlyDates[i])!]);
-
-  // ===== PHASE C: Compute z-score statistics =====
-  // Matches Python: norm_df = zscore_training_data(combined_df, combined_df)
-  // Global per-column mean/std using sample std (ddof=1, pandas default)
-  onProgress('Computing normalization statistics...', 15);
-  await tick();
-
-  // Feature z-score stats (global, from ALL valid rows)
-  const gArrays = [gldasSoilw, gldasYr01, gldasYr03, gldasYr05, gldasYr10];
-  const featureMeans: number[] = [];
-  const featureStds: number[] = [];
-
-  for (let f = 0; f < 5; f++) {
-    let sum = 0;
-    for (let r = 0; r < nRows; r++) sum += gArrays[f][r];
-    const mean = sum / nRows;
-    featureMeans.push(mean);
-
-    let sumSq = 0;
-    for (let r = 0; r < nRows; r++) sumSq += (gArrays[f][r] - mean) ** 2;
-    // Sample std (ddof=1) matching pandas .std() default
-    featureStds.push(nRows > 1 ? Math.sqrt(sumSq / (nRows - 1)) || 1 : 1);
-  }
-
-  // Per-well target z-score stats (from non-NaN PCHIP values in valid GLDAS rows)
-  // Matches Python: combined_df[well_names].mean() / .std() (per-column, skipna=True, ddof=1)
-  const wellTargetStats = new Map<string, { mean: number; std: number }>();
-  const wellPchipAtRows = new Map<string, (number | null)[]>();
-
-  for (const { well } of activeWells) {
-    const pchipFull = wellPchip.get(well.id);
-    if (!pchipFull) continue;
-
-    // Get PCHIP values at valid GLDAS rows
-    const pchipAtRows = validRowIndices.map(i => pchipFull[i]);
-    wellPchipAtRows.set(well.id, pchipAtRows);
-
-    const nonNull = pchipAtRows.filter((v): v is number => v !== null);
-    if (nonNull.length < 2) continue;
-
-    const mean = nonNull.reduce((a, b) => a + b, 0) / nonNull.length;
-    let sumSq = 0;
-    for (const v of nonNull) sumSq += (v - mean) ** 2;
-    // Sample std (ddof=1)
-    const std = Math.sqrt(sumSq / (nonNull.length - 1)) || 1;
-
-    wellTargetStats.set(well.id, { mean, std });
-  }
-
-  // ===== PHASE D: Build feature matrix for ALL valid rows =====
-  // Columns: 5 z-scored GLDAS + 1 min-max year + 12 one-hot month + 1 bias = 19
-  // Matches Python: names = ['soilw', ..., 'soilw_yr10', 'year', 'month_1', ..., 'month_12'] + bias
-  onProgress('Building feature matrix...', 18);
-  await tick();
-
-  // Year min-max normalization (matches Python: (year - min) / (max - min))
-  const years = validRowIndices.map(i => new Date(monthlyDates[i]).getUTCFullYear());
-  const yearMin = Math.min(...years);
-  const yearMax = Math.max(...years);
-  const yearRange = yearMax - yearMin || 1;
-
-  const allFeatures: number[][] = [];
-  for (let r = 0; r < nRows; r++) {
-    const d = new Date(monthlyDates[validRowIndices[r]]);
-    const year = d.getUTCFullYear();
-    const month = d.getUTCMonth(); // 0-11 (matches Python's 1-12 one-hot encoding order)
-
-    // Z-score GLDAS features (using global stats)
-    const zGldas = gArrays.map((arr, f) => (arr[r] - featureMeans[f]) / featureStds[f]);
-
-    // Min-max normalized year
-    const normYear = (year - yearMin) / yearRange;
-
-    // One-hot month (12 columns)
-    const monthOneHot = new Array(12).fill(0);
-    monthOneHot[month] = 1;
-
-    // Combine: 5 GLDAS + 1 year + 12 month + 1 bias = 19
-    // Bias matches Python: np.hstack((tx, np.ones(n).T))
-    allFeatures.push([...zGldas, normYear, ...monthOneHot, 1.0]);
-  }
-
-  // ===== PHASE E: Per-well ELM training and prediction =====
-  // Matches Python: impute_data(norm_df, well_names, names) — trains ELM for EVERY well
-  const allDataRows: ImputationDataRow[] = [];
+/** Each well's series, metrics and check from the MC+LNN fills (keyed by task id), saved as the model file */
+export async function assembleModel(
+  input: ImputationPipelineInput, aquifer: Aquifer, region: Region, plan: ImputationPlan,
+  fills: Map<string, FillResult | null>, log: (msg: string) => void,
+): Promise<ImputationModelResult> {
+  const { monthTs, raw, targets } = plan;
+  const T = monthTs.length;
+  const y0 = new Date(monthTs[0]).getUTCFullYear(), m0 = new Date(monthTs[0]).getUTCMonth();
+  const monthOf = (ts: number) => { const d = new Date(ts); return (d.getUTCFullYear() - y0) * 12 + d.getUTCMonth() - m0; };
+  const holdMonths = Math.round(input.holdYears * 12);
+  const data: Record<string, ImputationWellSeries> = {};
   const wellMetrics: Record<string, ImputationWellMetrics> = {};
 
-  for (let wi = 0; wi < activeWells.length; wi++) {
-    const { well } = activeWells[wi];
-    const pct = 20 + (wi / activeWells.length) * 70;
-    onProgress(`ELM training well ${wi + 1}/${activeWells.length}...`, pct);
-    // Yield before each well's SVD solve (~0.5-2s each) so progress text
-    // can repaint and Cancel takes effect between wells
-    await tick();
+  for (const target of targets) {
+    const { well, readings, row } = target;
+    const xs = readings.map(r => r.ts), ys = readings.map(r => r.value);
+    const mFirst = monthOf(xs[0]), mLast = monthOf(xs[xs.length - 1]);
+    const readMonths = new Set(xs.map(monthOf));
+    const fill = row >= 0 ? fills.get(`${well.id}|fill`) ?? null : null;
+    const nMeasured = row >= 0 ? raw[row].reduce((a, v) => a + (Number.isNaN(v) ? 0 : 1), 0) : readMonths.size;
 
-    const targetStats = wellTargetStats.get(well.id);
-    const pchipAtRows = wellPchipAtRows.get(well.id);
-    if (!targetStats || !pchipAtRows) {
-      onLog(`Well ${well.name}: skipped (insufficient PCHIP overlap with GLDAS)`);
-      continue;
-    }
-
-    // Z-score the PCHIP values for this well
-    // Matches Python: norm_df[well] = (combined_df[well] - mean) / std
-    const zPchip: (number | null)[] = pchipAtRows.map(v =>
-      v !== null ? (v - targetStats.mean) / targetStats.std : null
-    );
-
-    // Training rows: where z-scored PCHIP is non-NaN
-    // Matches Python: train_nona_df = comb_df.dropna(subset=[well])
-    const trainIndices: number[] = [];
-    const trainTargets: number[] = [];
-    for (let r = 0; r < nRows; r++) {
-      if (zPchip[r] !== null) {
-        trainIndices.push(r);
-        trainTargets.push(zPchip[r]!);
+    const start = Math.max(0, mFirst - holdMonths), end = Math.min(T - 1, mLast + holdMonths);
+    const pchipAt = interpolatePCHIP(xs, ys, monthTs.slice(start, end + 1).map(ts => Math.min(Math.max(ts, xs[0]), xs[xs.length - 1])));
+    // The level in each month beyond the record, working outwards from its ends
+    const beyond = new Float64Array(T).fill(NaN), estimated = new Uint8Array(T);
+    for (const [from, step, reading] of [[mFirst - 1, -1, ys[0]], [mLast + 1, 1, ys[ys.length - 1]]]) {
+      let level = reading;
+      for (let m = from; m >= start && m <= end; m += step) {
+        if (fill?.outside && Number.isFinite(fill.outside[m])
+          && fill.neighboursWithData[m] >= Math.min(MIN_NEIGHBOURS_WITH_DATA, fill.neighbours)) {
+          level = (fill.outside[m] + reading) / 2;
+          estimated[m] = 1;
+        }
+        beyond[m] = level;
       }
     }
+    const values: number[] = [], model: (number | null)[] = [];
+    let source = '';
+    let k = 0;   // the last reading before the month
+    for (let m = start; m <= end; m++) {
+      const ts = monthTs[m];
+      if (m < mFirst || m > mLast) {
+        model.push(estimated[m] ? round(fill!.outside![m]) : null);
+        values.push(round(beyond[m]));
+        source += estimated[m] ? 'm' : 'h';
+        continue;
+      }
+      const inside = fill ? fill.inside[m] : NaN;
+      model.push(Number.isFinite(inside) ? round(inside) : null);
+      while (k < xs.length - 2 && xs[k + 1] < ts) k++;
+      const longGap = !readMonths.has(m) && xs[k] < ts && ts < xs[k + 1] && (xs[k + 1] - xs[k]) / MS_PER_DAY >= MCLNN_GAP_DAYS;
+      if (longGap && Number.isFinite(inside)) { values.push(round(inside)); source += 'm'; }
+      else { values.push(round(pchipAt[m - start])); source += 'p'; }
+    }
+    // MC+LNN's test values at the measured months, as [index into values, value]
+    const test: [number, number][] = [];
+    if (fill) raw[row].forEach((v, m) => {
+      if (!Number.isNaN(v) && m >= start && m <= end && Number.isFinite(fill.insideTest[m])) test.push([m - start, round(fill.insideTest[m])]);
+    });
+    data[well.id] = { start: plan.months[start], values, source, ...(fill ? { model, test } : {}) };
 
-    if (trainIndices.length < 3) {
-      onLog(`Well ${well.name}: too few training points (${trainIndices.length}), skipping`);
-      continue;
+    // Metrics: MC+LNN's test values at the measured months against the monthly readings
+    let metrics: ImputationWellMetrics;
+    if (fill) {
+      const obs: number[] = [], est: number[] = [];
+      raw[row].forEach((v, m) => { if (!Number.isNaN(v)) { obs.push(v); est.push(fill.insideTest[m]); } });
+      const mean = obs.reduce((a, b) => a + b, 0) / obs.length;
+      const ssTot = obs.reduce((a, v) => a + (v - mean) ** 2, 0);
+      const ssRes = obs.reduce((a, v, i) => a + (v - est[i]) ** 2, 0);
+      metrics = { filled: 'mc-lnn', neighbours: fill.neighbours, r2: ssTot > 0 ? 1 - ssRes / ssTot : 0, rmse: Math.sqrt(ssRes / obs.length) };
+    } else {
+      const reason = row < 0 ? `fewer than ${MIN_MATRIX_MONTHS} months with readings`
+        : nMeasured < MIN_MEAS ? `fewer than ${MIN_MEAS} months with readings`
+        : 'no other wells in the aquifer whose readings track it';
+      metrics = { filled: 'simple', reason };
     }
 
-    // Training feature matrix (subset of allFeatures)
-    // Matches Python: tx = train_nona_df[names].values
-    const trainX = trainIndices.map(r => allFeatures[r]);
-
-    try {
-      // Train ELM on pre-normalized data
-      // Matches Python: W_out = np.linalg.lstsq(X.T.dot(X) + lamb*I, X.T.dot(ty))
-      const elmResult = trainElm(trainX, trainTargets, hiddenUnits, lambda);
-
-      // Compute R²/RMSE on original (denormalized) scale
-      const trainPredDenorm = elmResult.trainPredictions.map(v => v * targetStats.std + targetStats.mean);
-      const trainTargetsDenorm = trainTargets.map(v => v * targetStats.std + targetStats.mean);
-      const trainMean = trainTargetsDenorm.reduce((a, b) => a + b, 0) / trainTargetsDenorm.length;
-      let ssTot = 0, ssRes = 0;
-      for (let i = 0; i < trainTargetsDenorm.length; i++) {
-        ssTot += (trainTargetsDenorm[i] - trainMean) ** 2;
-        ssRes += (trainTargetsDenorm[i] - trainPredDenorm[i]) ** 2;
+    // The check: the hidden readings against MC+LNN filled without them, and against PCHIP through the rest
+    const checkFill = target.check ? fills.get(`${well.id}|check`) ?? null : null;
+    let check: ImputationCheck | undefined;
+    if (target.check && checkFill) {
+      const { from, to } = target.check;
+      const kept = readings.filter(r => r.ts <= from || r.ts >= to), hidden = readings.filter(r => r.ts > from && r.ts < to);
+      const pchip = interpolatePCHIP(kept.map(r => r.ts), kept.map(r => r.value), hidden.map(r => r.ts));
+      const scored = hidden.map((r, i) => ({ r, model: checkFill.inside[monthOf(r.ts)], pchip: pchip[i] })).filter(s => Number.isFinite(s.model));
+      if (scored.length >= CHECK_MIN_SCORED) {
+        check = {
+          from: isoDate(from), to: isoDate(to), n: scored.length,
+          model: rmseOf(scored.map(s => s.model - s.r.value)), pchip: rmseOf(scored.map(s => s.pchip - s.r.value)),
+        };
+        metrics.check = check;
       }
-      const r2 = ssTot === 0 ? 0 : 1 - ssRes / ssTot;
-      const rmse = Math.sqrt(ssRes / trainTargetsDenorm.length);
-
-      wellMetrics[well.id] = { r2, rmse };
-      onLog(`Well ${well.name}: ELM R²=${r2.toFixed(4)}, RMSE=${rmse.toFixed(2)} (${trainIndices.length} training pts)`);
-
-      // Predict for ALL valid rows (full extrapolation)
-      // Matches Python: predict(all_tx_values, W_in, b, W_out)
-      const allPredNorm = predictElm(elmResult.model, allFeatures);
-
-      // Denormalize predictions
-      // Matches Python: reverse_zscore_data(imputed_norm_df, ref_df)
-      // = imputed * ref_df.std() + ref_df.mean()
-      const allPredDenorm = allPredNorm.map(v => v * targetStats.std + targetStats.mean);
-
-      // Assemble data rows: PCHIP where available, else ELM
-      const pchipFull = wellPchip.get(well.id)!;
-      for (let r = 0; r < nRows; r++) {
-        const monthlyIdx = validRowIndices[r];
-        const pchipVal = pchipFull[monthlyIdx];
-        const modelVal = allPredDenorm[r];
-        const combined = pchipVal !== null ? pchipVal : modelVal;
-
-        allDataRows.push({
-          well_id: well.id,
-          date: monthlyDates[monthlyIdx],
-          model: modelVal,
-          pchip: pchipVal,
-          combined,
-        });
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      onLog(`Well ${well.name}: ELM training failed: ${msg}`);
     }
+    wellMetrics[well.id] = metrics;
 
+    const counts = { p: 0, m: 0, h: 0 } as Record<string, number>;
+    for (const c of source) counts[c]++;
+    log(`Well ${well.name || well.id}: `
+      + (fill ? `MC+LNN (${fill.neighbours} neighbours, R² ${metrics.r2!.toFixed(3)}, RMSE ${metrics.rmse!.toFixed(2)})` : `PCHIP and held readings only: ${metrics.reason}`)
+      + `; months: ${counts.p} PCHIP, ${counts.m} MC+LNN, ${counts.h} held`
+      + (check ? `; check, ${check.n} readings hidden ${check.from} to ${check.to}: MC+LNN ${check.model.toFixed(2)}, PCHIP ${check.pchip.toFixed(2)}` : ''));
   }
 
-  // ===== Step 5: Save result (90-100%) =====
-  onProgress('Saving model...', 90);
-  await tick();
+  const filled = Object.values(wellMetrics).filter(m => m.filled === 'mc-lnn').length;
+  log(`${targets.length} wells filled, ${filled} by MC+LNN; ${plan.omitted} wells with readings left out (fewer than `
+    + `${input.minObservations} readings over ${input.minTimeSpan} years)`);
+  const checks = summarizeChecks(wellMetrics);
+  if (input.check) {
+    log(checks
+      ? `Check: ${checks.wells} wells; MC+LNN was closer than PCHIP to the hidden readings at ${checks.modelCloser} `
+        + `(${Math.round((100 * checks.modelCloser) / checks.wells)}%); median RMSE MC+LNN ${checks.medianModel.toFixed(2)}, PCHIP ${checks.medianPchip.toFixed(2)}`
+      : 'Check: no well had enough readings to hide a stretch');
+  }
 
-  const code = slugify(title);
-  const aquiferSlug = slugify(aquifer.name);
-  const filePath = `${region.id}/${aquiferSlug}/model_wte_${code}.json`;
-
-  // Filter output rows to the user's requested date range
-  const outputStartTs = new Date(startDate).getTime();
-  const outputEndTs = new Date(endDate).getTime();
-  const outputRows = allDataRows.filter(row => {
-    const ts = new Date(row.date).getTime();
-    return ts >= outputStartTs && ts <= outputEndTs;
-  });
-
+  const code = slugify(input.title);
+  const filePath = `${region.id}/${slugify(aquifer.name)}/model_wte_${code}.json`;
   const params: ImputationParams = {
-    startDate,
-    endDate,
-    gldasStartDate: gldasFeatureStart,
-    gldasEndDate: gldasFeatureEnd,
-    minSamples,
-    gapSize,
-    padSize,
-    hiddenUnits,
-    lambda,
+    version: 2,
+    startDate: plan.months[0],
+    endDate: plan.months[T - 1],
+    minObservations: input.minObservations,
+    minTimeSpan: input.minTimeSpan,
+    holdYears: input.holdYears,
+    check: input.check,
   };
-
   const result: ImputationModelResult = {
-    title,
+    title: input.title,
     code,
     aquiferId: aquifer.id,
     aquiferName: aquifer.name,
@@ -477,15 +290,48 @@ export async function runImputationPipeline(
     createdAt: new Date().toISOString(),
     params,
     wellMetrics,
-    data: outputRows,
-    log: [], // Will be populated by caller from accumulated log messages
+    data,
+    log: [],
   };
-
-  // Save to My Data
-  await saveFiles([{ path: filePath, content: JSON.stringify(result) }]);
-
-  onProgress('Complete!', 100);
-  onLog('Imputation complete! Model saved.');
-
   return result;
+}
+
+/** Saves a model with its log */
+export async function saveModel(result: ImputationModelResult, logLines: string[]): Promise<void> {
+  result.log = logLines;
+  await saveFiles([{ path: result.filePath, content: JSON.stringify(result) }]);
+}
+
+/**
+ * The whole run on this thread, for when workers are unavailable: plan, every fill in turn (yielding between them, so the
+ * page stays responsive and Cancel takes effect), assemble, save.
+ */
+export async function runImputationPipeline(
+  input: ImputationPipelineInput, aquifer: Aquifer, region: Region, wells: Well[], measurements: Measurement[],
+  onLog: (msg: string) => void, onProgress: (step: string, pct: number) => void, isCancelled?: () => boolean,
+): Promise<ImputationModelResult> {
+  const logLines: string[] = [];
+  const log = (msg: string) => { logLines.push(msg); onLog(msg); };
+  const plan = planImputation(input, wells, measurements);
+  log(describePlan(plan));
+  const basin = basinOf(plan);
+  const fills = new Map<string, FillResult | null>();
+  for (let i = 0; i < plan.tasks.length; i++) {
+    if (isCancelled?.()) throw new PipelineCancelledError();
+    onProgress(`MC+LNN: ${i} of ${plan.tasks.length} fills done`, 5 + (90 * i) / plan.tasks.length);
+    await new Promise(r => setTimeout(r, 0));
+    fills.set(plan.tasks[i].id, fillTask(basin, plan.tasks[i]));
+  }
+  onProgress('Saving model...', 95);
+  const result = await assembleModel(input, aquifer, region, plan, fills, log);
+  await saveModel(result, logLines);
+  onProgress('Complete!', 100);
+  return result;
+}
+
+export function describePlan(plan: ImputationPlan): string {
+  const checks = plan.tasks.filter(t => t.hidden.length > 0).length;
+  return `${plan.months.length} months, ${plan.months[0].slice(0, 7)} to ${plan.months[plan.months.length - 1].slice(0, 7)}; `
+    + `${plan.targets.length} wells to fill, ${plan.raw.length} wells with ${MIN_MATRIX_MONTHS}+ months of readings as neighbours; `
+    + `${plan.tasks.length - checks} MC+LNN fills and ${checks} checks`;
 }

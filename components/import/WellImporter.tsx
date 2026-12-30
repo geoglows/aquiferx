@@ -1,8 +1,11 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { X, CheckCircle2, Loader2, AlertTriangle, Download, Upload, RefreshCw } from 'lucide-react';
-import { processUploadedFile, UploadedFile, saveFiles, deleteFile, isInUS, assignWellToAquifer, parseCSV, toCsv, WELLS_CSV_HEADERS } from '../../services/importUtils';
+import { processUploadedFile, UploadedFile, saveFiles, deleteFile, isInUS, assignWellToAquifer, aquifersContaining, parseCSV, toCsv, downloadCsv, WELLS_CSV_HEADERS, cleanDepth } from '../../services/importUtils';
 import { fetchUSGSWells, getUSGSApiKey, setUSGSApiKey } from '../../services/usgsApi';
-import { fetchGseBatch } from '../../services/gseLookup';
+
+type USGSWellSite = Awaited<ReturnType<typeof fetchUSGSWells>>[number];
+import { PlacedWell } from '../../services/sharedLocations';
+import { fetchGseBatch, GSE_SOURCE_US, GSE_SOURCE_GLOBAL } from '../../services/gseLookup';
 import { compareNames } from '../../utils/strings';
 import { SampleCoord } from '../../services/reprojection';
 import { useCrsPicker } from '../../hooks/useCrsPicker';
@@ -10,6 +13,7 @@ import CrsPickerPanel from './CrsPickerPanel';
 import ColumnMapperModal from './ColumnMapperModal';
 import ConfirmDialog from './ConfirmDialog';
 import { listRegions, readJson, readText } from '../../services/dataStore';
+import { hasGse } from '../../utils/geo';
 
 interface WellImporterProps {
   regionId: string;
@@ -46,19 +50,23 @@ const WellImporter: React.FC<WellImporterProps> = ({
   const [aquiferList, setAquiferList] = useState<{ id: string; name: string }[]>([]);
   const [aquifersGeojson, setAquifersGeojson] = useState<any>(null);
 
-  // Ground surface elevation lookup, for a file without a GSE column. It
-  // runs by itself once the well ID and coordinates are mapped, and Save
-  // doesn't wait for it: wells without a value are saved with a blank one.
+  // Ground surface elevation lookup, for the wells the file or the USGS gives
+  // no elevation (gseNeeded, below). It runs by itself once the well ID and
+  // coordinates are mapped, and Save doesn't wait for it: wells without a
+  // value are saved with a blank one.
   const gseRunRef = useRef(0);
   const [gseError, setGseError] = useState('');
   const [gseValues, setGseValues] = useState<Map<string, number>>(new Map());
   const [gseInterpolated, setGseInterpolated] = useState(false);
   const [gseProgress, setGseProgress] = useState({ current: 0, total: 0 });
   const [gseSource, setGseSource] = useState('');
+  const [gseFallback, setGseFallback] = useState(0);
   const [gseIsRunning, setGseIsRunning] = useState(false);
 
   // USGS download
   const [usgsWells, setUsgsWells] = useState<any[] | null>(null);
+  // Downloaded wells inside more than one aquifer's outline, left out
+  const [usgsAmbiguous, setUsgsAmbiguous] = useState<{ well: USGSWellSite; aquiferIds: string[] }[]>([]);
   const [usgsProgress, setUsgsProgress] = useState({ count: 0, done: false });
   const [usgsIsLoading, setUsgsIsLoading] = useState(false);
 
@@ -69,6 +77,8 @@ const WellImporter: React.FC<WellImporterProps> = ({
 
   // Per-aquifer well counts for scope-aware import mode
   const [wellCountsByAquifer, setWellCountsByAquifer] = useState<Record<string, number>>({});
+  // The region's wells, to check new wells against
+  const [existingRows, setExistingRows] = useState<Record<string, string>[]>([]);
 
   // USGS well refresh
   const [existingUsgsIds, setExistingUsgsIds] = useState<Set<string>>(new Set());
@@ -109,6 +119,7 @@ const WellImporter: React.FC<WellImporterProps> = ({
         const text = await readText(`${regionId}/wells.csv`);
         if (text !== null) {
           const { rows } = parseCSV(text);
+          setExistingRows(rows);
           const usgsIds = new Set<string>();
           for (const r of rows) {
             const id = r.well_id;
@@ -133,14 +144,15 @@ const WellImporter: React.FC<WellImporterProps> = ({
     })();
   }, [regionId]);
 
-  // Load aquifer list for assignment
+  // Load the aquifer outlines: for assignment, and to keep a USGS download to
+  // wells inside them (a single-unit region's one aquifer is its outline)
   useEffect(() => {
-    if (singleUnit) return;
     (async () => {
       try {
         const gj = await readJson(`${regionId}/aquifers.geojson`);
         if (gj) {
           setAquifersGeojson(gj);
+          if (singleUnit) return;
           const features = gj.type === 'FeatureCollection' ? gj.features : [gj];
           const list = features.map((f: any) => ({
             id: String(f.properties?.aquifer_id || ''),
@@ -163,12 +175,17 @@ const WellImporter: React.FC<WellImporterProps> = ({
     ? (wellCountsByAquifer[usgsScopeAquiferId] || 0)
     : existingWellCount;
 
+  // USGS depths are in feet below land surface
+  const usgsDepth = (ft?: number) => ft == null ? ''
+    : String(lengthUnit === 'ft' ? ft : Math.round(ft * 0.3048 * 100) / 100);
+
   const fieldDefs = [
     { key: 'well_id', label: 'Well ID', required: true },
     { key: 'well_name', label: 'Well Name', required: false },
     { key: 'lat', label: 'Latitude', required: true },
     { key: 'long', label: 'Longitude', required: true },
     { key: 'gse', label: 'Ground surface elevation (GSE)', required: false },
+    { key: 'well_depth', label: 'Well depth', required: false },
     ...(!singleUnit && aquiferAssignment === 'csv-field'
       ? [{ key: 'aquifer_id', label: 'Aquifer ID', required: false }] : []),
   ];
@@ -213,6 +230,46 @@ const WellImporter: React.FC<WellImporterProps> = ({
     return [minLat, minLng, maxLat, maxLng];
   };
 
+  // Place downloaded wells in their aquifers by location. A well inside more
+  // than one aquifer's outline (aquifers that share an outline keep deep and
+  // shallow wells apart) can't be told which it is in: it is left out and
+  // listed, unless the region already has it. A scoped download keeps the
+  // wells inside the chosen aquifer only.
+  const placeDownloaded = (wells: USGSWellSite[]) => {
+    const placed: { well: USGSWellSite; aquiferId: string }[] = [];
+    const ambiguous: { well: USGSWellSite; aquiferIds: string[] }[] = [];
+    const inRegion = new Set(existingRows.map(r => r.well_id));
+    for (const w of wells) {
+      if (!aquifersGeojson) { placed.push({ well: w, aquiferId: singleUnit ? '0' : '' }); continue; }
+      const ins = aquifersContaining(w.lat, w.lng, aquifersGeojson);
+      if (ins.length === 0) continue;
+      if (ins.length > 1) {
+        const inScope = usgsScope !== 'aquifer' || ins.includes(usgsScopeAquiferId);
+        if (inScope && !inRegion.has(w.siteId)) ambiguous.push({ well: w, aquiferIds: ins });
+        continue;
+      }
+      if (usgsScope === 'aquifer' && ins[0] !== usgsScopeAquiferId) continue;
+      placed.push({ well: w, aquiferId: ins[0] });
+    }
+    setUsgsAmbiguous(ambiguous);
+    return placed;
+  };
+
+  const downloadAmbiguousUsgs = () => {
+    const rows = usgsAmbiguous.map(({ well: w, aquiferIds }) => ({
+      well_id: w.siteId,
+      well_name: w.siteName,
+      lat: String(w.lat),
+      long: String(w.lng),
+      gse: w.gse ? String(lengthUnit === 'ft' ? Math.round(w.gse * 3.28084 * 100) / 100 : Math.round(w.gse * 100) / 100) : '',
+      well_depth: usgsDepth(w.depthFt),
+      aquifer_id: '',
+      aquifers_here: aquiferIds.join('; '),
+    }));
+    downloadCsv(`wells-in-two-aquifers-${regionId}.csv`,
+      ['well_id', 'well_name', 'lat', 'long', 'gse', 'well_depth', 'aquifer_id', 'aquifers_here'], rows);
+  };
+
   // USGS well download
   const handleUSGSDownload = async () => {
     setUsgsIsLoading(true);
@@ -236,30 +293,8 @@ const WellImporter: React.FC<WellImporterProps> = ({
         setUsgsProgress({ count, done: false });
       });
 
-      // Filter to aquifer boundaries and capture aquifer_id via point-in-polygon
-      let wellsWithAquifer: { well: typeof wells[0]; aquiferId: string }[];
-      if (aquifersGeojson) {
-        wellsWithAquifer = [];
-        if (usgsScope === 'aquifer') {
-          // Only match to the selected aquifer
-          const features = aquifersGeojson.type === 'FeatureCollection' ? aquifersGeojson.features : [aquifersGeojson];
-          const targetFeature = features.find((f: any) => String(f.properties?.aquifer_id) === usgsScopeAquiferId);
-          if (targetFeature) {
-            const scopedGj = { type: 'FeatureCollection', features: [targetFeature] };
-            for (const w of wells) {
-              const aqId = assignWellToAquifer(w.lat, w.lng, scopedGj);
-              if (aqId !== null) wellsWithAquifer.push({ well: w, aquiferId: aqId });
-            }
-          }
-        } else {
-          for (const w of wells) {
-            const aqId = assignWellToAquifer(w.lat, w.lng, aquifersGeojson);
-            if (aqId !== null) wellsWithAquifer.push({ well: w, aquiferId: aqId });
-          }
-        }
-      } else {
-        wellsWithAquifer = wells.map(w => ({ well: w, aquiferId: singleUnit ? '0' : '' }));
-      }
+      // Place each well in its aquifer by location
+      const wellsWithAquifer = placeDownloaded(wells);
 
       setUsgsWells(wellsWithAquifer.map(x => x.well));
       setUsgsProgress({ count: wellsWithAquifer.length, done: true });
@@ -271,14 +306,15 @@ const WellImporter: React.FC<WellImporterProps> = ({
         lat: String(w.lat),
         long: String(w.lng),
         gse: w.gse ? String(lengthUnit === 'ft' ? Math.round(w.gse * 3.28084 * 100) / 100 : Math.round(w.gse * 100) / 100) : '',
+        well_depth: usgsDepth(w.depthFt),
         aquifer_id: aquiferId,
       }));
-      const columns = ['well_id', 'well_name', 'lat', 'long', 'gse', 'aquifer_id'];
+      const columns = ['well_id', 'well_name', 'lat', 'long', 'gse', 'well_depth', 'aquifer_id'];
       setFile({
         name: 'USGS Wells',
         data: rows,
         columns,
-        mapping: { well_id: 'well_id', well_name: 'well_name', lat: 'lat', long: 'long', gse: 'gse', aquifer_id: 'aquifer_id' },
+        mapping: { well_id: 'well_id', well_name: 'well_name', lat: 'lat', long: 'long', gse: 'gse', well_depth: 'well_depth', aquifer_id: 'aquifer_id' },
         type: 'csv'
       });
     } catch (err) {
@@ -309,29 +345,8 @@ const WellImporter: React.FC<WellImporterProps> = ({
         setUsgsProgress({ count, done: false });
       });
 
-      // Filter to aquifer boundaries and capture aquifer_id
-      let wellsWithAquifer: { well: typeof wells[0]; aquiferId: string }[];
-      if (aquifersGeojson) {
-        wellsWithAquifer = [];
-        if (usgsScope === 'aquifer') {
-          const features = aquifersGeojson.type === 'FeatureCollection' ? aquifersGeojson.features : [aquifersGeojson];
-          const targetFeature = features.find((f: any) => String(f.properties?.aquifer_id) === usgsScopeAquiferId);
-          if (targetFeature) {
-            const scopedGj = { type: 'FeatureCollection', features: [targetFeature] };
-            for (const w of wells) {
-              const aqId = assignWellToAquifer(w.lat, w.lng, scopedGj);
-              if (aqId !== null) wellsWithAquifer.push({ well: w, aquiferId: aqId });
-            }
-          }
-        } else {
-          for (const w of wells) {
-            const aqId = assignWellToAquifer(w.lat, w.lng, aquifersGeojson);
-            if (aqId !== null) wellsWithAquifer.push({ well: w, aquiferId: aqId });
-          }
-        }
-      } else {
-        wellsWithAquifer = wells.map(w => ({ well: w, aquiferId: singleUnit ? '0' : '' }));
-      }
+      // Place each well in its aquifer by location
+      const wellsWithAquifer = placeDownloaded(wells);
 
       // Diff against existing USGS wells
       const newWells = wellsWithAquifer.filter(x => !existingUsgsIds.has(x.well.siteId));
@@ -348,14 +363,15 @@ const WellImporter: React.FC<WellImporterProps> = ({
           lat: String(w.lat),
           long: String(w.lng),
           gse: w.gse ? String(lengthUnit === 'ft' ? Math.round(w.gse * 3.28084 * 100) / 100 : Math.round(w.gse * 100) / 100) : '',
+          well_depth: usgsDepth(w.depthFt),
           aquifer_id: aquiferId,
         }));
-        const columns = ['well_id', 'well_name', 'lat', 'long', 'gse', 'aquifer_id'];
+        const columns = ['well_id', 'well_name', 'lat', 'long', 'gse', 'well_depth', 'aquifer_id'];
         setFile({
           name: 'USGS Wells (New)',
           data: rows,
           columns,
-          mapping: { well_id: 'well_id', well_name: 'well_name', lat: 'lat', long: 'long', gse: 'gse', aquifer_id: 'aquifer_id' },
+          mapping: { well_id: 'well_id', well_name: 'well_name', lat: 'lat', long: 'long', gse: 'gse', well_depth: 'well_depth', aquifer_id: 'aquifer_id' },
           type: 'csv'
         });
         setImportMode('append');
@@ -368,7 +384,20 @@ const WellImporter: React.FC<WellImporterProps> = ({
     setUsgsRefreshLoading(false);
   };
 
-  const needsGseInterpolation = file !== null && !file.mapping['gse'] && dataSource === 'upload';
+  // The wells to look up: every row when no GSE column is mapped, else the
+  // rows whose cell is blank, 0 or not a number (the USGS has no altitude for
+  // some wells). In Append, a well the region already has with an elevation
+  // keeps that one, so it is not looked up.
+  const gseCol = file?.mapping['gse'] || '';
+  const existingWithGse = useMemo(
+    () => new Set(existingRows.filter(r => hasGse(parseFloat(r.gse))).map(r => r.well_id)), [existingRows]);
+  const gseNeeded = useMemo(() => {
+    if (!file) return [];
+    const idCol = file.mapping['well_id'];
+    return (file.data as Record<string, string>[]).filter(w =>
+      (!gseCol || !hasGse(parseFloat(w[gseCol]))) && !(importMode === 'append' && existingWithGse.has(w[idCol])));
+  }, [file, gseCol, importMode, existingWithGse]);
+  const needsGseInterpolation = gseNeeded.length > 0;
 
   const interpolateGSE = async () => {
     if (!file) return;
@@ -383,7 +412,7 @@ const WellImporter: React.FC<WellImporterProps> = ({
     const longCol = file.mapping['long'];
     // Reproject via the selected CRS so elevation queries land at real
     // lat/lng, not raw easting/northing values.
-    const wells = (file.data as Record<string, string>[])
+    const wells = gseNeeded
       .map(w => {
         const { lat, lng } = parseRowCoords(w[latCol], w[longCol]);
         return { id: w[wellIdCol], lat, lng };
@@ -394,15 +423,17 @@ const WellImporter: React.FC<WellImporterProps> = ({
 
     setGseProgress({ current: 0, total: wells.length });
     const allInUS = wells.every(w => isInUS(w.lat, w.lng));
-    setGseSource(allInUS ? 'USGS 3DEP (~10 m)' : 'Copernicus DEM via Open-Meteo (~90 m)');
+    setGseSource(allInUS ? GSE_SOURCE_US : GSE_SOURCE_GLOBAL);
 
     try {
-      const { values } = await fetchGseBatch(wells, {
+      const { values, source, fallbackCount } = await fetchGseBatch(wells, {
         lengthUnit,
         onProgress: (current, total) => { if (run === gseRunRef.current) setGseProgress({ current, total }); },
       });
       if (run !== gseRunRef.current) return;
       setGseValues(values);
+      setGseSource(source);
+      setGseFallback(fallbackCount);
       setGseInterpolated(true);
     } catch (err) {
       if (run === gseRunRef.current) setGseError(String(err instanceof Error ? err.message : err));
@@ -415,7 +446,8 @@ const WellImporter: React.FC<WellImporterProps> = ({
   // inputs are stale is ignored when it returns
   const gseKey = needsGseInterpolation && file && file.mapping['well_id'] && file.mapping['lat'] && file.mapping['long'] &&
     crs.crsPreview?.ok !== false
-    ? [file.name, file.mapping['well_id'], file.mapping['lat'], file.mapping['long'], crs.coordinateCrs].join('|')
+    ? [file.name, file.mapping['well_id'], file.mapping['lat'], file.mapping['long'], gseCol, importMode, gseNeeded.length,
+      crs.coordinateCrs].join('|')
     : '';
   useEffect(() => {
     if (!gseKey) {
@@ -449,6 +481,75 @@ const WellImporter: React.FC<WellImporterProps> = ({
     }
   };
 
+  // In a region with aquifers, a well that ends up in none of them would be
+  // saved but never shown, so it is skipped, and counted here first
+  const aquiferIds = useMemo(() => new Set(aquiferList.map(a => a.id)), [aquiferList]);
+  const keepsWell = (aquiferId: string) => singleUnit || aquiferIds.size === 0 || aquiferIds.has(aquiferId);
+  const skippedOutside = useMemo(() => {
+    if (!file || singleUnit || aquiferIds.size === 0) return 0;
+    const idCol = file.mapping['well_id'], latCol = file.mapping['lat'], longCol = file.mapping['long'];
+    if (!idCol || !latCol || !longCol) return 0;
+    let n = 0;
+    for (const r of file.data as Record<string, string>[]) {
+      if (!r[idCol]) continue;
+      const { lat, lng } = parseRowCoords(r[latCol], r[longCol]);
+      if (lat === undefined || lng === undefined) continue;
+      if (!keepsWell(resolveAquiferId(r))) n++;
+    }
+    return n;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [file, singleUnit, aquiferIds, aquiferAssignment, selectedAquiferId, parseRowCoords, aquifersGeojson]);
+
+  // The wells already in the region that stay after this save
+  const isAquiferScopedUsgs = dataSource === 'usgs' && usgsScope === 'aquifer' && !!usgsScopeAquiferId;
+  const remainingRows = useMemo(() => {
+    if (isAquiferScopedUsgs) {
+      return importMode === 'replace' ? existingRows.filter(r => r.aquifer_id !== usgsScopeAquiferId) : existingRows;
+    }
+    return importMode === 'append' && existingWellCount > 0 ? existingRows : [];
+  }, [isAquiferScopedUsgs, importMode, existingRows, usgsScopeAquiferId, existingWellCount]);
+
+  // Placed by location, a new well inside more than one aquifer's outline
+  // (aquifers that share an outline keep deep and shallow wells apart) can't
+  // be told which aquifer it is in
+  const ambiguous = useMemo(() => {
+    const out: PlacedWell[] = [];
+    if (!file || dataSource !== 'upload' || singleUnit || aquiferAssignment !== 'by-location' || !aquifersGeojson) return out;
+    const idCol = file.mapping['well_id'], nameCol = file.mapping['well_name'];
+    const latCol = file.mapping['lat'], longCol = file.mapping['long'];
+    if (!idCol || !latCol || !longCol) return out;
+    if (crs.crsPreview?.ok === false) return out;
+    const staying = new Set(remainingRows.map(r => r.well_id));
+    const seen = new Set<string>();
+    (file.data as Record<string, string>[]).forEach((r, i) => {
+      const id = (r[idCol] || '').trim();
+      if (!id || seen.has(id) || staying.has(id)) return;
+      const { lat, lng } = parseRowCoords(r[latCol], r[longCol]);
+      if (lat === undefined || lng === undefined) return;
+      seen.add(id);
+      if (aquifersContaining(lat, lng, aquifersGeojson).length > 1) {
+        out.push({ id, name: nameCol ? r[nameCol] || '' : '', lat, lng, aquiferId: '', row: i + 2 });
+      }
+    });
+    return out;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [file, dataSource, remainingRows, singleUnit, aquiferAssignment, aquifersGeojson, parseRowCoords, crs.crsPreview?.ok]);
+
+  const fileRefused = ambiguous.length > 0;
+
+  const downloadAmbiguousList = () => {
+    const rows = ambiguous.map(w => ({
+      aquifer_ids: aquifersContaining(w.lat, w.lng, aquifersGeojson).join('; '),
+      well_id: w.id, well_name: w.name, latitude: String(w.lat), longitude: String(w.lng),
+      row: w.row != null ? String(w.row) : '',
+    }));
+    downloadCsv(`wells-to-fix-${regionId}.csv`, ['aquifer_ids', 'well_id', 'well_name', 'latitude', 'longitude', 'row'], rows);
+  };
+
+  // The file's elevation when it gives one, else the lookup's
+  const gseOf = (w: Record<string, string>, fileGse: string) =>
+    hasGse(parseFloat(fileGse)) ? fileGse : (gseValues.get(w[file?.mapping['well_id'] || ''])?.toString() ?? fileGse);
+
   const doSave = async () => {
     if (!file) return;
     setIsSaving(true);
@@ -459,7 +560,7 @@ const WellImporter: React.FC<WellImporterProps> = ({
       const wellNameCol = file.mapping['well_name'];
       const latCol = file.mapping['lat'];
       const longCol = file.mapping['long'];
-      const gseCol = file.mapping['gse'];
+      const depthCol = file.mapping['well_depth'];
 
       // Reproject lat/long through the selected CRS so the CSV always
       // stores WGS84 values, even when the user's source data was in a
@@ -473,13 +574,29 @@ const WellImporter: React.FC<WellImporterProps> = ({
           well_name: wellNameCol ? w[wellNameCol] || '' : '',
           lat: lat !== undefined ? String(lat) : '',
           long: lng !== undefined ? String(lng) : '',
-          gse: gseCol ? w[gseCol] || '' : (gseValues.get(w[wellIdCol])?.toString() ?? ''),
+          gse: gseOf(w, gseCol ? w[gseCol] || '' : ''),
+          well_depth: depthCol ? cleanDepth(w[depthCol]) : '',
           aquifer_id: aquiferId,
           aquifer_name: aquiferNameById.get(aquiferId) || '',
         };
-      }).filter(w => w.well_id && w.lat && w.long);
+      }).filter(w => w.well_id && w.lat && w.long && keepsWell(w.aquifer_id));
 
       const isAquiferScoped = dataSource === 'usgs' && usgsScope === 'aquifer' && usgsScopeAquiferId;
+
+      // Append keeps the wells already in the region, but takes their depth
+      // from the file when it gives one, and an elevation (the file's or the
+      // lookup's) when they have none: the way to add either later without
+      // Replace All deleting the measurements. An elevation already there
+      // stays, since the depths already converted with it would not move.
+      const depthById = new Map(processedWells.filter(w => w.well_depth).map(w => [w.well_id, w.well_depth]));
+      const gseById = new Map(processedWells.filter(w => hasGse(parseFloat(w.gse))).map(w => [w.well_id, w.gse]));
+      const withFileDepths = (existing: Record<string, string>[]) =>
+        existing.map(r => {
+          let out = r;
+          if (depthById.has(r.well_id)) out = { ...out, well_depth: depthById.get(r.well_id)! };
+          if (gseById.has(r.well_id) && !hasGse(parseFloat(r.gse))) out = { ...out, gse: gseById.get(r.well_id)! };
+          return out;
+        });
 
       if (isAquiferScoped) {
         // Aquifer-scoped: always merge with other aquifers' wells
@@ -501,7 +618,7 @@ const WellImporter: React.FC<WellImporterProps> = ({
         const existingIds = new Set(keptExisting.map(r => r.well_id));
         const toAdd = processedWells.filter(w => !existingIds.has(w.well_id));
 
-        const csv = toCsv(WELLS_CSV_HEADERS, [...keptExisting, ...toAdd]);
+        const csv = toCsv(WELLS_CSV_HEADERS, [...withFileDepths(keptExisting), ...toAdd]);
         await saveFiles([{ path: `${regionId}/wells.csv`, content: csv }]);
       } else if (importMode === 'append' && existingWellCount > 0) {
         // Load existing wells, skip duplicates
@@ -515,7 +632,7 @@ const WellImporter: React.FC<WellImporterProps> = ({
         const toAdd = processedWells.filter(w => !existingIds.has(w.well_id));
 
         // Merge: keep existing + add new
-        const csv = toCsv(WELLS_CSV_HEADERS, [...existingRows, ...toAdd]);
+        const csv = toCsv(WELLS_CSV_HEADERS, [...withFileDepths(existingRows), ...toAdd]);
         await saveFiles([{ path: `${regionId}/wells.csv`, content: csv }]);
       } else {
         // Region-wide replace: delete measurements then write
@@ -547,7 +664,8 @@ const WellImporter: React.FC<WellImporterProps> = ({
   };
 
   const isReady = file && file.mapping['well_id'] && file.mapping['lat'] && file.mapping['long'] &&
-    (singleUnit || aquiferAssignment !== 'single' || selectedAquiferId);
+    (singleUnit || aquiferAssignment !== 'single' || selectedAquiferId) &&
+    !fileRefused;
 
   return (
     <div className="fixed inset-0 z-[105] flex items-center justify-center bg-black/40" onClick={onClose}>
@@ -609,7 +727,7 @@ const WellImporter: React.FC<WellImporterProps> = ({
             </div>
             <p className="text-xs text-slate-400 mt-1">
               {importMode === 'append'
-                ? 'New wells will be added. Duplicates (by ID) are skipped.'
+                ? `New wells will be added. Wells already in the region (by ID) are kept, and get an elevation if they have none${file?.mapping['well_depth'] ? ', and the well depth from the file where it gives one' : ''}.`
                 : usgsScope === 'aquifer' && usgsScopeAquiferId
                   ? 'Existing wells in this aquifer will be replaced. Other aquifers are not affected.'
                   : 'All existing wells and measurements will be deleted first.'}
@@ -797,10 +915,58 @@ const WellImporter: React.FC<WellImporterProps> = ({
           </div>
         )}
 
+        {/* Downloaded wells inside more than one aquifer outline, left out */}
+        {dataSource === 'usgs' && usgsAmbiguous.length > 0 && (
+          <div className="p-3 mb-4 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-900 space-y-2">
+            <p className="flex items-start gap-2">
+              <AlertTriangle size={14} className="shrink-0 mt-0.5" />
+              <span>
+                {usgsAmbiguous.length} downloaded well{usgsAmbiguous.length === 1 ? ' falls' : 's fall'} inside more than one
+                aquifer's outline, so {usgsAmbiguous.length === 1 ? 'its aquifer' : 'their aquifers'} can't be told from the
+                location, and {usgsAmbiguous.length === 1 ? 'it is' : 'they are'} left out. The list has each well's depth and an
+                empty aquifer_id column: fill it in and add the wells with Upload CSV and the aquifer_id column.
+              </span>
+            </p>
+            <button onClick={downloadAmbiguousUsgs} className="flex items-center gap-1.5 font-medium text-blue-700 hover:text-blue-900 hover:underline">
+              <Download size={13} /> Download the list of wells (CSV)
+            </button>
+          </div>
+        )}
+
         {/* Coordinate reference system — upload flow with mapped lat/long */}
         {file && dataSource === 'upload' && file.mapping['lat'] && file.mapping['long'] && (
           <div className="mb-4 p-4 bg-sky-50 border border-sky-200 rounded-lg">
             <CrsPickerPanel crs={crs} />
+          </div>
+        )}
+
+        {skippedOutside > 0 && (
+          <div className="flex items-start gap-2 p-3 mb-4 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-800">
+            <AlertTriangle size={14} className="shrink-0 mt-0.5" />
+            <span>
+              {skippedOutside} well{skippedOutside === 1 ? '' : 's'}{' '}
+              {aquiferAssignment === 'by-location'
+                ? `${skippedOutside === 1 ? 'falls' : 'fall'} outside every aquifer`
+                : `${skippedOutside === 1 ? 'has' : 'have'} no aquifer ID this region has`}
+              {' '}and will be skipped.
+            </span>
+          </div>
+        )}
+
+        {/* Placed by location, a well inside two outlines is refused */}
+        {fileRefused && (
+          <div className="p-3 mb-4 bg-red-50 border border-red-200 rounded-lg text-xs text-red-800 space-y-2">
+            <p className="flex items-start gap-2">
+              <AlertTriangle size={14} className="shrink-0 mt-0.5" />
+              <span>
+                {ambiguous.length} well{ambiguous.length === 1 ? ' falls' : 's fall'} inside more than one
+                aquifer's outline, so {ambiguous.length === 1 ? 'its aquifer' : 'their aquifers'} can't be told from
+                the location. Give the file an Aquifer ID column and use it.
+              </span>
+            </p>
+            <button onClick={downloadAmbiguousList} className="flex items-center gap-1.5 font-medium text-blue-700 hover:text-blue-900 hover:underline">
+              <Download size={13} /> Download the list of wells (CSV)
+            </button>
           </div>
         )}
 
@@ -810,10 +976,19 @@ const WellImporter: React.FC<WellImporterProps> = ({
           return (
             <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg mb-4 text-sm text-slate-600">
               <p className="font-medium text-slate-700 mb-1">Ground surface elevation (GSE)</p>
+              {gseCol && (
+                <p className="text-xs mb-1">
+                  {gseNeeded.length} well{gseNeeded.length === 1 ? ' has' : 's have'} no elevation in{' '}
+                  {dataSource === 'usgs' ? 'the USGS records' : 'the file'}, so {gseNeeded.length === 1 ? 'it is' : 'they are'}{' '}
+                  looked up from an elevation model.
+                </p>
+              )}
               {!gseKey && !gseIsRunning && (
                 <p className="text-xs">
-                  The file has no GSE column, so it will be looked up from an elevation model once the well ID and
-                  coordinates are mapped{crs.crsPreview?.ok === false ? ' and the coordinates land inside the region' : ''}.
+                  {gseCol
+                    ? 'The lookup starts once the well ID and coordinates are mapped'
+                    : 'The file has no GSE column, so it will be looked up from an elevation model once the well ID and coordinates are mapped'}
+                  {crs.crsPreview?.ok === false ? ' and the coordinates land inside the region' : ''}.
                 </p>
               )}
               {gseIsRunning && (
@@ -828,6 +1003,11 @@ const WellImporter: React.FC<WellImporterProps> = ({
                   <p className="text-xs flex items-center gap-2 text-green-700">
                     <CheckCircle2 size={14} className="shrink-0" /> Found for {gseValues.size} well{gseValues.size === 1 ? '' : 's'}, from {gseSource}.
                   </p>
+                  {gseFallback > 0 && (
+                    <p className="text-xs mt-1 text-slate-600">
+                      The terrain tiles did not answer for {gseFallback} of them, which have the Copernicus DEM value via Open-Meteo (~90 m) instead.
+                    </p>
+                  )}
                   {missing > 0 && (
                     <p className="text-xs flex items-center gap-2 mt-1 text-amber-700">
                       <AlertTriangle size={14} className="shrink-0" />

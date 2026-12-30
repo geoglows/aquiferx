@@ -2,6 +2,7 @@ import React, { useMemo, useRef, useEffect, useCallback } from 'react';
 import { Well, Measurement } from '../types';
 import { interpolatePCHIP } from '../utils/interpolation';
 import { cssVar, useTheme } from '../utils/theme';
+import { niceAxis, yearTicks } from '../utils/chartAxes';
 
 const PREVIEW_COLORS = [
   '#3b82f6', '#ef4444', '#10b981', '#f59e0b', '#8b5cf6', '#ec4899',
@@ -12,13 +13,16 @@ const PREVIEW_COLORS = [
 interface PchipPreviewCanvasProps {
   wells: Well[];
   wteMeasurements: Measurement[];
+  /** Wells drawn in colour (the rest in grey); all in colour when absent */
+  highlightIds?: Set<string>;
   startTs?: number;
   endTs?: number;
-  gldasRange?: { min: number; max: number };
+  /** A stretch of time shaded behind the lines, e.g. a model's months */
+  shadeRange?: { min: number; max: number };
 }
 
 const PchipPreviewCanvas: React.FC<PchipPreviewCanvasProps> = ({
-  wells, wteMeasurements, startTs, endTs, gldasRange,
+  wells, wteMeasurements, highlightIds, startTs, endTs, shadeRange,
 }) => {
   const theme = useTheme();
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -32,7 +36,7 @@ const PchipPreviewCanvas: React.FC<PchipPreviewCanvasProps> = ({
       byWell.get(m.wellId)!.push(m);
     }
 
-    const series: { points: [number, number][]; color: string }[] = [];
+    const series: { points: [number, number][]; color: string | null }[] = [];
     let colorIdx = 0;
 
     for (const [wellId, meas] of byWell) {
@@ -57,12 +61,17 @@ const PchipPreviewCanvas: React.FC<PchipPreviewCanvasProps> = ({
       const interpolatedY = interpolatePCHIP(xValues, yValues, targetX);
       const points: [number, number][] = targetX.map((x, i) => [x, interpolatedY[i]]);
 
-      series.push({ points, color: PREVIEW_COLORS[colorIdx % PREVIEW_COLORS.length] });
-      colorIdx++;
+      if (highlightIds && !highlightIds.has(wellId)) {
+        series.push({ points, color: null });
+      } else {
+        series.push({ points, color: PREVIEW_COLORS[colorIdx % PREVIEW_COLORS.length] });
+        colorIdx++;
+      }
     }
 
-    return series;
-  }, [wteMeasurements]);
+    // Grey lines first, so the coloured ones lie on top
+    return [...series.filter(s => s.color === null), ...series.filter(s => s.color !== null)];
+  }, [wteMeasurements, highlightIds]);
 
   const draw = useCallback(() => {
     const canvas = canvasRef.current;
@@ -98,16 +107,16 @@ const PchipPreviewCanvas: React.FC<PchipPreviewCanvasProps> = ({
     }
     if (xMin >= xMax || yMin >= yMax) return;
 
-    // Extend x-axis to the union of data span and GLDAS span so output-date markers are visible
-    if (gldasRange) {
-      if (gldasRange.min < xMin) xMin = gldasRange.min;
-      if (gldasRange.max > xMax) xMax = gldasRange.max;
+    // Extend x-axis to the shaded stretch so its markers are visible
+    if (shadeRange) {
+      if (shadeRange.min < xMin) xMin = shadeRange.min;
+      if (shadeRange.max > xMax) xMax = shadeRange.max;
     }
 
-    // Add 5% Y padding
-    const yPad = (yMax - yMin) * 0.05 || 1;
-    yMin -= yPad;
-    yMax += yPad;
+    // Round elevations on the y axis (chartAxes.niceAxis), which also sets its range
+    const yAxis = niceAxis(yMin, yMax, 4);
+    if (yAxis) { yMin = yAxis.domain[0]; yMax = yAxis.domain[1]; }
+    const yTicks = yAxis?.ticks ?? [];
 
     const toX = (v: number) => margin.left + ((v - xMin) / (xMax - xMin)) * plotW;
     const toY = (v: number) => margin.top + (1 - (v - yMin) / (yMax - yMin)) * plotH;
@@ -116,10 +125,10 @@ const PchipPreviewCanvas: React.FC<PchipPreviewCanvasProps> = ({
     ctx.fillStyle = cssVar('--bg');
     ctx.fillRect(0, 0, W, H);
 
-    // GLDAS range shading
-    if (gldasRange) {
-      const gx1 = Math.max(margin.left, toX(gldasRange.min));
-      const gx2 = Math.min(W - margin.right, toX(gldasRange.max));
+    // Shaded stretch
+    if (shadeRange) {
+      const gx1 = Math.max(margin.left, toX(shadeRange.min));
+      const gx2 = Math.min(W - margin.right, toX(shadeRange.max));
       if (gx2 > gx1) {
         ctx.fillStyle = 'rgba(59, 130, 246, 0.07)';
         ctx.fillRect(gx1, margin.top, gx2 - gx1, plotH);
@@ -129,8 +138,8 @@ const PchipPreviewCanvas: React.FC<PchipPreviewCanvasProps> = ({
     // Grid lines
     ctx.strokeStyle = cssVar('--chart-grid');
     ctx.lineWidth = 0.5;
-    for (let i = 0; i <= 4; i++) {
-      const y = margin.top + (i / 4) * plotH;
+    for (const v of yTicks) {
+      const y = toY(v);
       ctx.beginPath();
       ctx.moveTo(margin.left, y);
       ctx.lineTo(W - margin.right, y);
@@ -163,9 +172,9 @@ const PchipPreviewCanvas: React.FC<PchipPreviewCanvasProps> = ({
 
     // Draw wells
     for (const s of wellSeries) {
-      ctx.strokeStyle = s.color;
+      ctx.strokeStyle = s.color ?? '#94a3b8';
       ctx.lineWidth = 0.8;
-      ctx.globalAlpha = 0.6;
+      ctx.globalAlpha = s.color ? 0.6 : 0.3;
       ctx.beginPath();
       for (let i = 0; i < s.points.length; i++) {
         const px = toX(s.points[i][0]);
@@ -181,25 +190,20 @@ const PchipPreviewCanvas: React.FC<PchipPreviewCanvasProps> = ({
     ctx.fillStyle = cssVar('--chart-text');
     ctx.font = '10px system-ui, sans-serif';
     ctx.textAlign = 'center';
-    const startYear = new Date(xMin).getFullYear();
-    const endYear = new Date(xMax).getFullYear();
-    const yearStep = Math.max(1, Math.round((endYear - startYear) / 8));
-    for (let y = startYear; y <= endYear; y += yearStep) {
-      const t = new Date(y, 0, 1).getTime();
+    // Round years (1950, 1960, ...), where they fell on 1951, 1962, 1973
+    for (const t of yearTicks(xMin, xMax, 9)) {
       const px = toX(t);
       if (px >= margin.left && px <= W - margin.right) {
-        ctx.fillText(String(y), px, H - 5);
+        ctx.fillText(String(new Date(t).getUTCFullYear()), px, H - 5);
       }
     }
 
     // Y-axis labels
     ctx.textAlign = 'right';
-    for (let i = 0; i <= 4; i++) {
-      const val = yMin + (1 - i / 4) * (yMax - yMin);
-      const py = margin.top + (i / 4) * plotH;
-      ctx.fillText(val.toFixed(0), margin.left - 4, py + 3);
+    for (const v of yTicks) {
+      ctx.fillText(v.toLocaleString(undefined, { maximumFractionDigits: 2 }), margin.left - 4, toY(v) + 3);
     }
-  }, [wellSeries, startTs, endTs, gldasRange, theme]);
+  }, [wellSeries, startTs, endTs, shadeRange, theme]);
 
   useEffect(() => {
     const raf = requestAnimationFrame(() => draw());

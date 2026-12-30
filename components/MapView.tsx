@@ -16,6 +16,10 @@ const BasemapIcon = () => (
 
 /** Well marker fill by how many measurements of the current data type a well has. App's legend uses the same values. */
 export const WELL_COUNT_COLORS = { none: '#ef4444', one: '#6b7280', many: '#0000ff' };
+/** With a model open (decision 111a): how the model filled each well, in the chart's colours */
+export const MODEL_WELL_COLORS = { 'mc-lnn': '#3b82f6', simple: '#ef4444', none: '#9ca3af' };
+const MODEL_WELL_LABELS = { 'mc-lnn': 'Filled by MC+LNN', simple: 'PCHIP and held readings only', none: 'Not in the model' };
+export type ModelWellStatus = Map<string, 'mc-lnn' | 'simple'>;
 
 const BASEMAPS = {
   'Topographic (Esri)': {
@@ -68,6 +72,8 @@ interface MapViewProps {
   selectedDataType?: string;
   wellColors?: Map<string, string> | null;
   aquiferColors?: Map<string, string> | null;
+  /** The open model's wells and how each was filled; wells missing from it are not in the model. Null with no model open. */
+  modelWellStatus?: ModelWellStatus | null;
   // Eligible-well time ranges for the active raster (null when the
   // Active Wells toggle is off). The per-frame active set is derived
   // here from the playback-frame context.
@@ -102,6 +108,7 @@ const MapView = forwardRef<MapViewHandle, MapViewProps>(({
   selectedDataType = 'wte',
   wellColors,
   aquiferColors,
+  modelWellStatus,
   wellTimeRanges,
   onRegionClick,
   onAquiferClick,
@@ -174,6 +181,25 @@ const MapView = forwardRef<MapViewHandle, MapViewProps>(({
   const visibleWellsRef = useRef<Well[]>([]);
   const prevSelectedAquiferIdRef = useRef<string | null>(null);
   const prevSelectedRegionIdRef = useRef<string | null>(null);
+
+  // What the map was last framed on (all regions, a region or an aquifer), kept
+  // as a function so it can refit for the map's current size, and whether the
+  // user has moved the map since. The chart panel opening shrinks the map;
+  // refitting then keeps the framed area in view without undoing a zoom the
+  // user made.
+  const frameRef = useRef<((animate: boolean) => void) | null>(null);
+  const userMovedRef = useRef(false);
+  const programmaticMoveRef = useRef(false);
+  const programmaticTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const frameView = (fit: (animate: boolean) => void, animate: boolean) => {
+    frameRef.current = fit;
+    userMovedRef.current = false;
+    programmaticMoveRef.current = true;
+    // moveend clears the flag; the timer covers a fit that does not move the map at all
+    clearTimeout(programmaticTimerRef.current);
+    programmaticTimerRef.current = setTimeout(() => { programmaticMoveRef.current = false; }, animate ? 2500 : 300);
+    fit(animate);
+  };
   const wellJustClickedRef = useRef(false);
   const mouseDownPosRef = useRef<{ x: number; y: number } | null>(null);
   const aquifersRef = useRef(aquifers);
@@ -266,18 +292,20 @@ const MapView = forwardRef<MapViewHandle, MapViewProps>(({
     }
   }, [filterDatesEnabled]);
 
-  // Wells that pass the date filter (measurement span overlaps filter range)
+  // Wells that pass the date filter: at least one measurement of this data type inside the years. A well measured
+  // before and after them but not during them is left out.
   const dateFilterPassingWells = useMemo(() => {
     if (!filterDatesEnabled || (appliedMinYear == null && appliedMaxYear == null)) return null;
     const filterMin = appliedMinYear != null ? new Date(appliedMinYear, 0, 1).getTime() : -Infinity;
     const filterMax = appliedMaxYear != null ? new Date(appliedMaxYear, 11, 31, 23, 59, 59, 999).getTime() : Infinity;
-    // A well passes if its [earliest, latest] range overlaps [filterMin, filterMax]
     const passing = new Set<string>();
-    for (const [key, s] of wellStats) {
-      if (s.minTs <= filterMax && s.maxTs >= filterMin) passing.add(key);
+    for (const m of measurements) {
+      if (m.dataType !== selectedDataType) continue;
+      const ts = new Date(m.date).getTime();
+      if (ts >= filterMin && ts <= filterMax) passing.add(`${m.regionId}:${m.aquiferId}:${m.wellId}`);
     }
     return passing;
-  }, [wellStats, filterDatesEnabled, appliedMinYear, appliedMaxYear]);
+  }, [measurements, selectedDataType, filterDatesEnabled, appliedMinYear, appliedMaxYear]);
 
   // Notify parent of date filter changes
   useEffect(() => {
@@ -378,7 +406,35 @@ const MapView = forwardRef<MapViewHandle, MapViewProps>(({
 
   useEffect(() => {
     if (!mapRef.current) {
-      mapRef.current = L.map('map-container', { boxZoom: false, zoomSnap: 0.5, zoomDelta: 0.5 }).setView([39, -98], 4);
+      mapRef.current = L.map('map-container', { boxZoom: false, zoomSnap: 0.25, zoomDelta: 0.5 }).setView([39, -98], 4);
+
+      // Any move the app did not start (drag, wheel, zoom buttons, search) means the
+      // user has their own view, which a later refit must not undo
+      mapRef.current.on('movestart', () => { if (!programmaticMoveRef.current) userMovedRef.current = true; });
+      mapRef.current.on('moveend', () => { programmaticMoveRef.current = false; });
+
+      // Frame button under + and -: back to the open aquifer, region, or all regions
+      const FrameControl = L.Control.extend({
+        onAdd() {
+          const bar = L.DomUtil.create('div', 'leaflet-bar leaflet-control');
+          const a = L.DomUtil.create('a', '', bar);
+          a.href = '#';
+          a.title = 'Zoom to fit what is open';
+          a.setAttribute('role', 'button');
+          a.setAttribute('aria-label', 'Zoom to fit');
+          a.style.display = 'flex';
+          a.style.alignItems = 'center';
+          a.style.justifyContent = 'center';
+          a.innerHTML = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/></svg>';
+          L.DomEvent.disableClickPropagation(bar);
+          L.DomEvent.on(a, 'click', e => {
+            L.DomEvent.preventDefault(e);
+            if (frameRef.current) frameView(frameRef.current, true);
+          });
+          return bar;
+        },
+      });
+      new FrameControl({ position: 'topleft' }).addTo(mapRef.current);
 
       const basemap = BASEMAPS[currentBasemap];
       basemapLayerRef.current = L.tileLayer(basemap.url, {
@@ -446,6 +502,9 @@ const MapView = forwardRef<MapViewHandle, MapViewProps>(({
           }
           if (clickedAquifer) {
             onAquiferClickRef.current(clickedAquifer);
+          } else if (isPointInGeoJSON(lat, lng, curRegion.geojson)) {
+            // Inside the open region but outside its aquifers: stay, even where another region overlaps
+            onWellBoxSelectRef.current([]);
           } else {
             let clickedRegion: Region | null = null;
             for (const r of regionsRef.current) {
@@ -479,7 +538,11 @@ const MapView = forwardRef<MapViewHandle, MapViewProps>(({
     let timer: ReturnType<typeof setTimeout> | undefined;
     const observer = new ResizeObserver(() => {
       clearTimeout(timer);
-      timer = setTimeout(() => map.invalidateSize({ pan: false }), 200);
+      timer = setTimeout(() => {
+        map.invalidateSize({ pan: false });
+        // Keep the framed area in view, unless the user has moved the map since
+        if (frameRef.current && !userMovedRef.current) frameView(frameRef.current, false);
+      }, 200);
     });
     observer.observe(map.getContainer());
     return () => { clearTimeout(timer); observer.disconnect(); };
@@ -532,8 +595,11 @@ const MapView = forwardRef<MapViewHandle, MapViewProps>(({
         ]).flat()
       );
       if (allBounds.isValid()) {
-        const zoom = Math.max(mapRef.current.getBoundsZoom(allBounds, false, L.point(20, 20)), 2.5);
-        mapRef.current.setView(allBounds.getCenter(), zoom, { animate: false });
+        const map = mapRef.current;
+        frameView(animate => {
+          const zoom = Math.max(map.getBoundsZoom(allBounds, false, L.point(20, 20)), 2.5);
+          map.setView(allBounds.getCenter(), zoom, { animate });
+        }, false);
       }
     }
   }, [regions, selectedRegion]);
@@ -585,7 +651,10 @@ const MapView = forwardRef<MapViewHandle, MapViewProps>(({
           [selectedRegion.bounds[0], selectedRegion.bounds[1]],
           [selectedRegion.bounds[2], selectedRegion.bounds[3]]
         );
-        mapRef.current.flyToBounds(rBounds, { padding: [40, 40], duration: 1.5 });
+        const map = mapRef.current;
+        frameView(animate => animate
+          ? map.flyToBounds(rBounds, { padding: [20, 20], duration: 1.5 })
+          : map.fitBounds(rBounds, { padding: [20, 20], animate: false }), true);
       }
       prevSelectedRegionIdRef.current = selectedRegion.id;
     } else {
@@ -621,6 +690,26 @@ const MapView = forwardRef<MapViewHandle, MapViewProps>(({
   // Build well markers — only when wells/aquifer/filter changes, NOT on selection change
   const wellMarkerMapRef = useRef<Map<string, L.CircleMarker>>(new Map());
 
+  // Wells drawn on top of each other (nested wells): a click on them opens a
+  // list to pick from, at the click's position in the map
+  const [wellPicker, setWellPicker] = useState<{ x: number; y: number; wells: Well[] } | null>(null);
+  const OVERLAP_PX = 8;
+  const wellsUnderPoint = (pt: L.Point): Well[] => {
+    const map = mapRef.current;
+    if (!map) return [];
+    return visibleWellsRef.current.filter(o => map.latLngToContainerPoint(L.latLng(o.lat, o.lng)).distanceTo(pt) <= OVERLAP_PX);
+  };
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !wellPicker) return;
+    const close = () => setWellPicker(null);
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') close(); };
+    map.on('movestart zoomstart click', close);
+    document.addEventListener('keydown', onKey);
+    return () => { map.off('movestart zoomstart click', close); document.removeEventListener('keydown', onKey); };
+  }, [wellPicker]);
+  useEffect(() => { setWellPicker(null); }, [wells, selectedAquifer]);
+
   useEffect(() => {
     if (!wellLayerRef.current || !mapRef.current) return;
     wellLayerRef.current.clearLayers();
@@ -635,7 +724,9 @@ const MapView = forwardRef<MapViewHandle, MapViewProps>(({
         if (dateFilterPassingWells && !dateFilterPassingWells.has(wellKey)) return;
         visible.push(w);
         const trendColor = wellColors?.get(w.id);
-        const defaultColor = measurementCount === 0 ? WELL_COUNT_COLORS.none
+        const modelKey = modelWellStatus ? modelWellStatus.get(w.id) ?? 'none' : null;
+        const defaultColor = modelKey ? MODEL_WELL_COLORS[modelKey]
+          : measurementCount === 0 ? WELL_COUNT_COLORS.none
           : measurementCount === 1 ? WELL_COUNT_COLORS.one
           : WELL_COUNT_COLORS.many;
         const marker = L.circleMarker([w.lat, w.lng], {
@@ -646,7 +737,16 @@ const MapView = forwardRef<MapViewHandle, MapViewProps>(({
           opacity: 1,
           fillOpacity: 0.9
         });
-        marker.bindTooltip(`Well: ${w.name}<br/>ID: ${w.id}${w.gse ? `<br/>GSE: ${w.gse}` : ''}<br/>Observations: ${measurementCount}`, { direction: 'top' });
+        const unit = selectedRegion?.lengthUnit ? ` ${selectedRegion.lengthUnit}` : '';
+        // Content is a function, so the count of wells drawn under this one
+        // is taken when the popup opens, at the zoom of the moment
+        marker.bindTooltip(() => {
+          const map = mapRef.current;
+          const others = map ? wellsUnderPoint(map.latLngToContainerPoint(L.latLng(w.lat, w.lng))).length - 1 : 0;
+          return `Well: ${w.name}<br/>ID: ${w.id}${w.gse ? `<br/>GSE: ${w.gse}${unit}` : ''}${w.depth != null ? `<br/>Well depth: ${w.depth}${unit}` : ''}<br/>Observations: ${measurementCount}`
+            + (modelKey ? `<br/>${MODEL_WELL_LABELS[modelKey]}` : '')
+            + (others > 0 ? `<br/><i>${others} more well${others === 1 ? '' : 's'} here; click to choose</i>` : '');
+        }, { direction: 'top' });
         marker.on('click', (e) => {
           // Stop the native DOM event from reaching the map container
           const ne = (e as any).originalEvent;
@@ -655,6 +755,14 @@ const MapView = forwardRef<MapViewHandle, MapViewProps>(({
           wellJustClickedRef.current = true;
           setTimeout(() => { wellJustClickedRef.current = false; }, 50);
           const shiftKey = ne?.shiftKey ?? false;
+          const under = shiftKey ? [] : wellsUnderPoint((e as L.LeafletMouseEvent).containerPoint);
+          if (under.length > 1) {
+            const pt = (e as L.LeafletMouseEvent).containerPoint;
+            marker.closeTooltip();
+            setWellPicker({ x: pt.x, y: pt.y, wells: under });
+            return;
+          }
+          setWellPicker(null);
           onWellClick(w, shiftKey);
         });
         wellLayerRef.current?.addLayer(marker);
@@ -667,14 +775,17 @@ const MapView = forwardRef<MapViewHandle, MapViewProps>(({
           [selectedAquifer.bounds[0], selectedAquifer.bounds[1]],
           [selectedAquifer.bounds[2], selectedAquifer.bounds[3]]
         );
-        mapRef.current.flyToBounds(aBounds, { padding: [40, 40], duration: 1 });
+        const map = mapRef.current;
+        frameView(animate => animate
+          ? map.flyToBounds(aBounds, { padding: [20, 20], duration: 1 })
+          : map.fitBounds(aBounds, { padding: [20, 20], animate: false }), true);
       }
       prevSelectedAquiferIdRef.current = selectedAquifer.id;
     } else {
       prevSelectedAquiferIdRef.current = null;
     }
     visibleWellsRef.current = visible;
-  }, [wells, selectedAquifer, wellMeasurementCounts, minObs, dateFilterPassingWells, wellColors]);
+  }, [wells, selectedAquifer, wellMeasurementCounts, minObs, dateFilterPassingWells, wellColors, modelWellStatus, selectedRegion?.lengthUnit]);
 
   // Update marker styles when selection or raster active wells change — no clearing/recreation
   useEffect(() => {
@@ -688,7 +799,8 @@ const MapView = forwardRef<MapViewHandle, MapViewProps>(({
         ? (rasterActiveWellIds.has(wellId) ? '#22c55e' : '#4b5563')
         : null;
       const measurementCount = wellMeasurementCounts.get(wellKeyMap.get(wellId) || '') || 0;
-      const defaultFill = measurementCount === 0 ? WELL_COUNT_COLORS.none
+      const defaultFill = modelWellStatus ? MODEL_WELL_COLORS[modelWellStatus.get(wellId) ?? 'none']
+        : measurementCount === 0 ? WELL_COUNT_COLORS.none
         : measurementCount === 1 ? WELL_COUNT_COLORS.one
         : WELL_COUNT_COLORS.many;
       marker.setStyle({
@@ -698,7 +810,7 @@ const MapView = forwardRef<MapViewHandle, MapViewProps>(({
         weight: isSelected ? 2 : 1,
       });
     });
-  }, [selectedWells, wells, wellColors, rasterActiveWellIds, wellMeasurementCounts]);
+  }, [selectedWells, wells, wellColors, rasterActiveWellIds, wellMeasurementCounts, modelWellStatus]);
 
   // Well labels
   useEffect(() => {
@@ -845,6 +957,46 @@ const MapView = forwardRef<MapViewHandle, MapViewProps>(({
           )}
         </div>
       )}
+
+      {/* Wells drawn on top of each other: pick one, or all of them */}
+      {wellPicker && (() => {
+        const size = mapRef.current?.getSize();
+        const W = 280;
+        const left = size && wellPicker.x + 12 + W > size.x ? Math.max(4, wellPicker.x - 12 - W) : wellPicker.x + 12;
+        const top = size ? Math.max(4, Math.min(wellPicker.y - 12, size.y - 60 - wellPicker.wells.length * 44)) : wellPicker.y;
+        const unit = selectedRegion?.lengthUnit || '';
+        const sorted = [...wellPicker.wells].sort((a, b) =>
+          (a.depth ?? Infinity) - (b.depth ?? Infinity) || a.name.localeCompare(b.name));
+        return (
+          <div className="absolute z-[1000] bg-white border border-slate-200 rounded-lg shadow-lg text-xs overflow-hidden"
+            style={{ left, top, width: W }} onClick={e => e.stopPropagation()}>
+            <div className="px-3 py-1.5 bg-slate-50 border-b border-slate-200 text-slate-500 flex items-center justify-between">
+              <span>{wellPicker.wells.length} wells here</span>
+              <button onClick={() => { onWellBoxSelect(sorted); setWellPicker(null); }}
+                className="font-medium text-blue-700 hover:text-blue-900 hover:underline">Select all</button>
+            </div>
+            <ul className="max-h-72 overflow-y-auto">
+              {sorted.map(w => {
+                const n = wellMeasurementCounts.get(`${w.regionId}:${w.aquiferId}:${w.id}`) || 0;
+                return (
+                  <li key={w.id}>
+                    <button onClick={() => { onWellClick(w, false); setWellPicker(null); }}
+                      className="w-full text-left px-3 py-1.5 hover:bg-slate-100 border-b border-slate-100 last:border-0">
+                      <div className="truncate">
+                        <span className="font-medium text-slate-800">{w.name || w.id}</span>
+                        {w.name && w.name !== w.id && <span className="ml-1.5 font-mono text-[10px] text-slate-400">{w.id}</span>}
+                      </div>
+                      <div className="text-slate-500 truncate">
+                        {w.depth != null ? `${w.depth.toLocaleString()} ${unit} deep · ` : ''}{n.toLocaleString()} observation{n === 1 ? '' : 's'}
+                      </div>
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
+        );
+      })()}
 
       {/* Well Search */}
       {selectedAquifer && (

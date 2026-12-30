@@ -5,6 +5,10 @@ import {
 } from 'recharts';
 import { Measurement, Well, DataType } from '../types';
 import { interpolatePCHIP, kernelSmooth } from '../utils/interpolation';
+import { dateTime } from '../utils/dates';
+import { dateTicks, niceDomain } from '../utils/chartAxes';
+import { hasGse } from '../utils/geo';
+import { MIN_TREND_SPAN_YEARS, MS_PER_YEAR } from '../utils/trends';
 
 // Tailwind 400s. These were the 500s, chosen when the plot sat on white; on a
 // dark ground that whole rank reads muddy. Lifted as a set rather than one at a
@@ -17,7 +21,7 @@ const SERIES_COLORS = [
 
 // Ground surface elevation. Saddle brown at #8B4513 was nearly invisible here;
 // this is the same hue carried up to sit alongside the palette above.
-const GSE_COLOR = '#c08457';
+export const GSE_COLOR = '#c08457';
 
 
 const SMOOTH_COLOR = '#f97316'; // orange
@@ -53,6 +57,7 @@ interface DotPosition extends SelectedPoint {
 }
 
 const HIT_RADIUS = 15;
+
 
 const TimeSeriesChart: React.FC<TimeSeriesChartProps> = ({ measurements, selectedWells, showGSE, showTrendLine, showSmooth, smoothMonths, usePCHIP = true, dataType, lengthUnit = 'ft', referenceDate, rasterTimeRange, trendWindowStart, dateFilter, onEditMeasurement, onDeleteMeasurement, onEscapeUnhandled }) => {
   const [selectedPoint, setSelectedPoint] = useState<SelectedPoint | null>(null);
@@ -124,12 +129,12 @@ const TimeSeriesChart: React.FC<TimeSeriesChartProps> = ({ measurements, selecte
     for (const wellId of orderedWellIds) {
       const wellMeasurements = byWell.get(wellId)!;
       const sorted = [...wellMeasurements]
-        .filter(m => !isNaN(new Date(m.date).getTime()))
-        .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
+        .filter(m => !isNaN(dateTime(m.date)))
+        .sort((a, b) => dateTime(a.date) - dateTime(b.date));
 
       if (sorted.length === 0) continue;
 
-      const xValues = sorted.map(m => new Date(m.date).getTime());
+      const xValues = sorted.map(m => dateTime(m.date));
       const yValues = sorted.map(m => m.value);
       const actualSet = new Set(xValues);
       const interpMap = new Map<number, number>();
@@ -189,13 +194,13 @@ const TimeSeriesChart: React.FC<TimeSeriesChartProps> = ({ measurements, selecte
     return { chartData: data, wellIds: orderedWellIds };
   }, [measurements, selectedWells, usePCHIP]);
 
-  // Compute linear regression trend lines per well (requires >= 2 measurements)
+  // Compute linear regression trend lines per well (measurements at least MIN_TREND_SPAN_YEARS apart)
   const trendData = useMemo(() => {
     if (!showTrendLine || measurements.length === 0 || selectedWells.length === 0) return null;
 
     const byWell = new Map<string, { x: number; y: number }[]>();
     for (const m of measurements) {
-      const t = new Date(m.date).getTime();
+      const t = dateTime(m.date);
       if (isNaN(t)) continue;
       // When trendWindowStart is set, only use points within the window for fitting
       if (trendWindowStart !== undefined && t < trendWindowStart) continue;
@@ -203,11 +208,12 @@ const TimeSeriesChart: React.FC<TimeSeriesChartProps> = ({ measurements, selecte
       byWell.get(m.wellId)!.push({ x: t, y: m.value });
     }
 
-    const MS_PER_YEAR = 365.25 * 86400000;
     const lines = new Map<string, { startDate: number; startVal: number; endDate: number; endVal: number; slopePerYear: number }>();
 
     for (const [wellId, points] of byWell) {
       if (points.length < 2) continue;
+      const xs = points.map(p => p.x);
+      if (Math.max(...xs) - Math.min(...xs) < MIN_TREND_SPAN_YEARS * MS_PER_YEAR) continue;
 
       // Linear regression: y = mx + b
       const n = points.length;
@@ -258,11 +264,11 @@ const TimeSeriesChart: React.FC<TimeSeriesChartProps> = ({ measurements, selecte
       if (!wellMeas) continue;
 
       const sorted = [...wellMeas]
-        .filter(m => !isNaN(new Date(m.date).getTime()))
-        .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
+        .filter(m => !isNaN(dateTime(m.date)))
+        .sort((a, b) => dateTime(a.date) - dateTime(b.date));
       if (sorted.length < 2) continue;
 
-      const xValues = sorted.map(m => new Date(m.date).getTime());
+      const xValues = sorted.map(m => dateTime(m.date));
       const yValues = sorted.map(m => m.value);
 
       // Monthly output grid spanning the well's data range
@@ -329,7 +335,7 @@ const TimeSeriesChart: React.FC<TimeSeriesChartProps> = ({ measurements, selecte
     if (!showGSE) return ['auto', 'auto'] as const;
     const gseValues = selectedWells
       .map(w => w.gse)
-      .filter(v => v != null && !isNaN(v));
+      .filter(hasGse);
     if (gseValues.length === 0) return ['auto', 'auto'] as const;
 
     const allValues: number[] = [];
@@ -345,7 +351,7 @@ const TimeSeriesChart: React.FC<TimeSeriesChartProps> = ({ measurements, selecte
     const dataMin = Math.min(...allValues);
     const dataMax = Math.max(...allValues, ...gseValues);
     const padding = (dataMax - dataMin) * 0.05 || 1;
-    return [dataMin - padding, dataMax + padding];
+    return niceDomain(dataMin - padding, dataMax + padding);
   }, [showGSE, selectedWells, finalChartData]);
 
   modalsOpenRef.current = !!(contextMenu || editModal || deleteModal);
@@ -476,6 +482,22 @@ const TimeSeriesChart: React.FC<TimeSeriesChartProps> = ({ measurements, selecte
     const d = new Date(tickItem);
     return `${d.getMonth() + 1}/${d.getFullYear()}`;
   };
+  // The date range shown: the zoom, the trend window, the maps' dates, or the data, each padded 2%
+  const xDomain: [number, number] | ['auto', 'auto'] = zoomLeft != null && zoomRight != null
+    ? [zoomLeft, zoomRight]
+    : trendWindowStart !== undefined
+      ? (() => { const range = Date.now() - trendWindowStart; const pad = range * 0.02; return [trendWindowStart - pad, Date.now() + pad] as [number, number]; })()
+      : rasterTimeRange
+        ? (() => { const range = rasterTimeRange[1] - rasterTimeRange[0]; const pad = range * 0.02; return [rasterTimeRange[0] - pad, rasterTimeRange[1] + pad] as [number, number]; })()
+        : finalChartData.length > 0
+          ? (() => { const range = (finalChartData[finalChartData.length - 1].date as number) - (finalChartData[0].date as number); const pad = range * 0.02; return [finalChartData[0].date as number - pad, finalChartData[finalChartData.length - 1].date as number + pad] as [number, number]; })()
+          : ['auto', 'auto'];
+  // Unzoomed, the axis also stretches to take in every point (allowDataOverflow is off), so the ticks cover the data too. With
+  // ticks for the trend window alone, a 30-year window over a 110-year record left the first 80 years unlabelled.
+  const xTickRange: [number, number] | null = xDomain[0] === 'auto' ? null
+    : zoomLeft != null && zoomRight != null ? xDomain as [number, number]
+    : finalChartData.reduce<[number, number]>((r, p) => [Math.min(r[0], p.date as number), Math.max(r[1], p.date as number)], xDomain as [number, number]);
+  const xTicks = xTickRange ? dateTicks(xTickRange[0], xTickRange[1]) : { ticks: [] as number[], format: formatXAxis };
 
   const wellNameMap = new Map<string, string>();
   for (const w of selectedWells) {
@@ -584,17 +606,10 @@ const TimeSeriesChart: React.FC<TimeSeriesChartProps> = ({ measurements, selecte
           <XAxis
             dataKey="date"
             type="number"
-            domain={zoomLeft != null && zoomRight != null
-              ? [zoomLeft, zoomRight]
-              : trendWindowStart !== undefined
-                ? (() => { const range = Date.now() - trendWindowStart; const pad = range * 0.02; return [trendWindowStart - pad, Date.now() + pad]; })()
-                : rasterTimeRange
-                  ? (() => { const range = rasterTimeRange[1] - rasterTimeRange[0]; const pad = range * 0.02; return [rasterTimeRange[0] - pad, rasterTimeRange[1] + pad]; })()
-                  : finalChartData.length > 0
-                    ? (() => { const range = (finalChartData[finalChartData.length - 1].date as number) - (finalChartData[0].date as number); const pad = range * 0.02; return [finalChartData[0].date as number - pad, finalChartData[finalChartData.length - 1].date as number + pad]; })()
-                    : ['auto', 'auto']}
+            domain={xDomain}
             allowDataOverflow={zoomLeft != null}
-            tickFormatter={formatXAxis}
+            ticks={xTicks.ticks.length ? xTicks.ticks : undefined}
+            tickFormatter={xTicks.ticks.length ? xTicks.format : formatXAxis}
             stroke="#475569"
             fontSize={11}
             tick={{ fill: 'var(--chart-text)' }}
@@ -711,7 +726,7 @@ const TimeSeriesChart: React.FC<TimeSeriesChartProps> = ({ measurements, selecte
             );
           })}
           {showGSE && dataType.code === 'wte' && selectedWells.map((well) => {
-            if (well.gse == null || isNaN(well.gse)) return null;
+            if (!hasGse(well.gse)) return null;
             return (
               <ReferenceLine
                 key={`gse_${well.id}`}
@@ -761,17 +776,21 @@ const TimeSeriesChart: React.FC<TimeSeriesChartProps> = ({ measurements, selecte
               {...{ fill: '#9ca3af', stroke: '#9ca3af' } as any}
             />
           )}
-          {showTrendLine && trendData && wellIds.map((wellId) => {
+          {showTrendLine && trendData && wellIds.map((wellId, i) => {
             const line = trendData.get(wellId);
             if (!line) return null;
-            const thresholds = lengthUnit === 'm' ? { extreme: 0.6, moderate: 0.15 } : { extreme: 2.0, moderate: 0.5 };
-            const slope = line.slopePerYear;
-            let color: string;
-            if (slope < -thresholds.extreme) color = '#DC2626';
-            else if (slope < -thresholds.moderate) color = '#FB923C';
-            else if (slope <= thresholds.moderate) color = '#CA8A04';
-            else if (slope <= thresholds.extreme) color = '#38BDF8';
-            else color = '#2563EB';
+            // A water level's line takes the color of its trend class; the classes are rates in the region's length
+            // unit, so any other data type's line takes the well's own color
+            let color = SERIES_COLORS[i % SERIES_COLORS.length];
+            if (dataType.code === 'wte') {
+              const thresholds = lengthUnit === 'm' ? { extreme: 0.6, moderate: 0.15 } : { extreme: 2.0, moderate: 0.5 };
+              const slope = line.slopePerYear;
+              if (slope < -thresholds.extreme) color = '#DC2626';
+              else if (slope < -thresholds.moderate) color = '#FB923C';
+              else if (slope <= thresholds.moderate) color = '#CA8A04';
+              else if (slope <= thresholds.extreme) color = '#38BDF8';
+              else color = '#2563EB';
+            }
             return (
               <Line
                 key={`trend_${wellId}`}

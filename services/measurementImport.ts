@@ -6,6 +6,7 @@
  * this logic were where the importer's bugs lived).
  */
 import { parseDate } from './importUtils';
+import { hasGse } from '../utils/geo';
 
 // Type alias (not interface) so it picks up the implicit index signature
 // and stays assignable to the CSV writer's Record<string, string>
@@ -21,20 +22,52 @@ export type DuplicateStrategy = 'keep-all' | 'average' | 'maximum';
 /** Columns every data_{code}.csv is written with. */
 export const MEASUREMENT_CSV_HEADERS = ['well_id', 'date', 'value', 'aquifer_id'];
 
-/**
- * Convert a depth-below-surface reading to a water table elevation.
- * Returns the original string when there is no usable GSE or the value
- * does not parse — callers decide whether such rows are kept.
- */
-export function depthToWte(rawValue: string, gse: number): string {
-  const raw = parseFloat(rawValue);
-  if (isNaN(raw) || gse <= 0) return rawValue;
-  return String(Math.round((gse - Math.abs(raw)) * 100) / 100);
+/** Convert a depth-below-surface reading to a water table elevation. */
+export function depthToWte(depth: number, gse: number): string {
+  return String(Math.round((gse - Math.abs(depth)) * 100) / 100);
+}
+
+/** Rows buildMeasurementRows left out, for the import summary. */
+export interface SkippedRows {
+  /** Values that are not numbers, such as "<0.05" or "dry" */
+  nonNumeric: number;
+  /** A few of those values, to show what was skipped */
+  nonNumericExamples: string[];
+  /** Values whose date is empty or can't be read in the chosen format, such as "15-Jan-2024" */
+  badDate: number;
+  /** A few of those dates */
+  badDateExamples: string[];
+  /** Depths to water whose well has no ground surface elevation to convert them with */
+  noGse: number;
+  /** The source rows behind each count, for the import report */
+  nonNumericRows: { source: Record<string, string>; wellId: string; value: string }[];
+  badDateRows: { source: Record<string, string>; wellId: string; value: string }[];
+  noGseRows: { source: Record<string, string>; wellId: string; value: string }[];
 }
 
 /**
+ * One line of the import report: a row of the file that was left out, or
+ * whose value was combined with others or met one already in the region.
+ */
+export type ImportReportRow = {
+  issue: string;
+  /** The row's number as a spreadsheet shows it, the header being row 1 */
+  row: string;
+  well_id: string;
+  well_name: string;
+  date: string;
+  data_type: string;
+  value: string;
+  result: string;
+};
+export const IMPORT_REPORT_HEADERS = ['issue', 'row', 'well_id', 'well_name', 'date', 'data_type', 'value', 'result'];
+
+/**
  * Build normalized measurement rows for one data type from source CSV rows.
- * Rows without a resolvable well, date, or value are dropped.
+ * Rows without a resolvable well or a value are dropped. Values that are not
+ * numbers, values whose date can't be read and depths that can't be
+ * converted are dropped and counted in `skipped`: stored, they would be
+ * ignored on load, or mix depths into elevations.
  */
 export function buildMeasurementRows(
   sourceRows: Record<string, string>[],
@@ -47,34 +80,67 @@ export function buildMeasurementRows(
     resolveAquifer: (row: Record<string, string>) => string;
     gseOf: (wellId: string) => number;
   }
-): MeasurementRow[] {
+): { rows: MeasurementRow[]; skipped: SkippedRows; sourceOf: Map<MeasurementRow, Record<string, string>> } {
   const out: MeasurementRow[] = [];
+  const sourceOf = new Map<MeasurementRow, Record<string, string>>();
+  const skipped: SkippedRows = {
+    nonNumeric: 0, nonNumericExamples: [], badDate: 0, badDateExamples: [], noGse: 0,
+    nonNumericRows: [], badDateRows: [], noGseRows: [],
+  };
   for (const r of sourceRows) {
     const wid = opts.rowToWellId(r);
-    if (!wid || !r[opts.dateCol] || !r[opts.valueCol]) continue;
-    const value = opts.convertDepthToWte
-      ? depthToWte(r[opts.valueCol], opts.gseOf(wid))
-      : r[opts.valueCol];
-    out.push({
+    const raw = (r[opts.valueCol] || '').trim();
+    // An empty value cell is a parameter not measured in that sample
+    if (!wid || !raw) continue;
+    const date = parseDate(r[opts.dateCol], opts.dateFormat);
+    if (!date) {
+      const rawDate = (r[opts.dateCol] || '').trim();
+      skipped.badDate++;
+      skipped.badDateRows.push({ source: r, wellId: wid, value: raw });
+      if (rawDate && skipped.badDateExamples.length < 3 && !skipped.badDateExamples.includes(rawDate)) {
+        skipped.badDateExamples.push(rawDate);
+      }
+      continue;
+    }
+    // Number() rather than parseFloat: "12 mg/L" or "12,5" must not pass as 12
+    const num = Number(raw);
+    if (!isFinite(num)) {
+      skipped.nonNumeric++;
+      skipped.nonNumericRows.push({ source: r, wellId: wid, value: raw });
+      if (skipped.nonNumericExamples.length < 3 && !skipped.nonNumericExamples.includes(raw)) {
+        skipped.nonNumericExamples.push(raw);
+      }
+      continue;
+    }
+    let value = raw;
+    if (opts.convertDepthToWte) {
+      const gse = opts.gseOf(wid);
+      if (!hasGse(gse)) { skipped.noGse++; skipped.noGseRows.push({ source: r, wellId: wid, value: raw }); continue; }
+      value = depthToWte(num, gse);
+    }
+    const row: MeasurementRow = {
       well_id: wid,
-      date: parseDate(r[opts.dateCol], opts.dateFormat),
+      date,
       value,
       aquifer_id: opts.resolveAquifer(r),
-    });
+    };
+    out.push(row);
+    sourceOf.set(row, r);
   }
-  return out;
+  return { rows: out, skipped, sourceOf };
 }
 
 /**
  * Collapse in-batch duplicates (same well_id + date) according to the
- * user-selected strategy. Returns the surviving rows and how many were
- * collapsed (for the import summary).
+ * user-selected strategy. Returns the surviving rows, how many were
+ * collapsed (for the import summary), and each set of rows combined with
+ * the value they became (for the import report).
  */
 export function dedupMeasurements(
   rows: MeasurementRow[],
   strategy: DuplicateStrategy
-): { rows: MeasurementRow[]; collapsed: number } {
-  if (strategy === 'keep-all') return { rows, collapsed: 0 };
+): { rows: MeasurementRow[]; collapsed: number; groups: { rows: MeasurementRow[]; value: string }[] } {
+  if (strategy === 'keep-all') return { rows, collapsed: 0, groups: [] };
 
   const groups = new Map<string, MeasurementRow[]>();
   for (const r of rows) {
@@ -85,6 +151,7 @@ export function dedupMeasurements(
 
   let collapsed = 0;
   const result: MeasurementRow[] = [];
+  const combined: { rows: MeasurementRow[]; value: string }[] = [];
   for (const [, group] of groups) {
     if (group.length === 1) { result.push(group[0]); continue; }
     collapsed += group.length - 1;
@@ -99,8 +166,9 @@ export function dedupMeasurements(
       finalVal = String(Math.max(...nums));
     }
     result.push({ ...group[0], value: finalVal });
+    combined.push({ rows: group, value: finalVal });
   }
-  return { rows: result, collapsed };
+  return { rows: result, collapsed, groups: combined };
 }
 
 /**

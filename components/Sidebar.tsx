@@ -1,7 +1,7 @@
 
 import React, { useState, useRef, useEffect, useMemo, useCallback } from 'react';
-import { Region, Aquifer, RasterAnalysisMeta, ImputationModelMeta, MapDisplay } from '../types';
-import { MapPin, Droplets, MoreVertical, Pencil, Trash2, Download, Layers, Loader2, Info, Check, X as XIcon, ChevronRight, ChevronDown, Activity, Eye, EyeOff, Copy, Plus, Upload, Settings } from 'lucide-react';
+import { Region, Aquifer, RasterAnalysisMeta, ImputationModelMeta, MapDisplay, isCurrentModel } from '../types';
+import { MapPin, Droplets, MoreVertical, Pencil, Trash2, Download, Layers, Loader2, Info, Check, X as XIcon, ChevronRight, ChevronDown, Activity, Eye, EyeOff, Copy, Plus, Upload, Settings, Mountain } from 'lucide-react';
 import type { DataSource } from '../services/dataStore';
 import PanelActions from './PanelActions';
 import { useTheme } from '../utils/theme';
@@ -25,7 +25,12 @@ interface SidebarProps {
   onEditRegion: (id: string, newName: string, lengthUnit: 'ft' | 'm', singleUnit: boolean) => void;
   /** Regions with wells, whose unit and single-unit setting can no longer change. */
   regionsWithWells: Set<string>;
+  /** Wells in each aquifer, keyed `${regionId}:${aquiferId}`, shown after its name. */
+  aquiferWellCounts: Map<string, number>;
   onDownloadRegion: (id: string) => void;
+  /** Wells without a ground surface elevation in each region */
+  missingGseCounts: Map<string, number>;
+  onLookUpElevations: (id: string) => void;
   onDeleteRegion: (id: string) => void | Promise<void>;
   onRenameAquifer: (id: string, newName: string) => void;
   onDeleteAquifer: (id: string) => void;
@@ -89,7 +94,10 @@ const Sidebar: React.FC<SidebarProps> = ({
   onToggleRegionVisibility,
   onEditRegion,
   regionsWithWells,
+  aquiferWellCounts,
   onDownloadRegion,
+  missingGseCounts,
+  onLookUpElevations,
   onDeleteRegion,
   onRenameAquifer,
   onDeleteAquifer,
@@ -692,17 +700,6 @@ const Sidebar: React.FC<SidebarProps> = ({
             )}
           </div>
         )}
-        {/* Hover metadata tooltip */}
-        <div className="absolute left-full ml-2 top-0 hidden group-hover/raster:block z-[60] pointer-events-none">
-          <div className="rfs-tip text-[11px] p-3 min-w-[220px] leading-relaxed">
-            <div className="font-semibold text-[var(--raster)] mb-1.5">{displayTitle}</div>
-            <div><span className="text-[var(--text-faint)]">Dates:</span> {m.params.startDate} &mdash; {m.params.endDate}</div>
-            <div><span className="text-[var(--text-faint)]">Interval:</span> {m.params.interval}</div>
-            <div><span className="text-[var(--text-faint)]">Resolution:</span> {m.params.resolution}</div>
-            <div><span className="text-[var(--text-faint)]">Data Type:</span> {m.dataType.toUpperCase()}</div>
-            <div className="mt-1.5 text-[var(--text-faint)] text-[10px]">Created {new Date(m.createdAt).toLocaleDateString()}</div>
-          </div>
-        </div>
       </div>
     );
   };
@@ -807,7 +804,8 @@ const Sidebar: React.FC<SidebarProps> = ({
             {isModelLoading
               ? <Loader2 size={12} className="flex-shrink-0 animate-spin" />
               : <Activity size={12} className="flex-shrink-0 opacity-70" />}
-            <span className="truncate">{m.title}</span>
+            <span className={`truncate ${isCurrentModel(m) ? '' : 'opacity-60 line-through'}`}>{m.title}</span>
+            {!isCurrentModel(m) && <span className="text-[9px] text-[var(--text-faint)] flex-shrink-0">older method</span>}
             {isActive && <span className="ml-auto w-1.5 h-1.5 rounded-full bg-current flex-shrink-0" />}
           </button>
           <div
@@ -858,16 +856,6 @@ const Sidebar: React.FC<SidebarProps> = ({
             )}
           </div>
         )}
-        {/* Hover metadata tooltip */}
-        <div className="absolute left-full ml-2 top-0 hidden group-hover/model:block z-[60] pointer-events-none">
-          <div className="rfs-tip text-[11px] p-3 min-w-[220px] leading-relaxed">
-            <div className="font-semibold text-[var(--model)] mb-1.5">{m.title}</div>
-            <div><span className="text-[var(--text-faint)]">Dates:</span> {m.params.startDate} &mdash; {m.params.endDate}</div>
-            <div><span className="text-[var(--text-faint)]">Gap Size:</span> {m.params.gapSize} months</div>
-            <div><span className="text-[var(--text-faint)]">Wells Modeled:</span> {Object.keys(m.wellMetrics).length}</div>
-            <div className="mt-1.5 text-[var(--text-faint)] text-[10px]">Created {new Date(m.createdAt).toLocaleDateString()}</div>
-          </div>
-        </div>
       </div>
     );
   };
@@ -956,7 +944,12 @@ const Sidebar: React.FC<SidebarProps> = ({
                   className="rfs-input"
                 />
               ) : (
-                <span className="truncate block">{a.name}</span>
+                <span className="flex min-w-0">
+                  <span className="truncate">{a.name}</span>
+                  <span className="ml-1 flex-shrink-0 text-[var(--text-faint)]">
+                    ({(aquiferWellCounts.get(`${a.regionId}:${a.id}`) ?? 0).toLocaleString()})
+                  </span>
+                </span>
               )}
             </div>
             {!isEditing && !readOnly && (
@@ -1138,6 +1131,16 @@ const Sidebar: React.FC<SidebarProps> = ({
                 <Download size={12} />
                 <span>Download</span>
               </button>
+              {!readOnly && (missingGseCounts.get(r.id) ?? 0) > 0 && (
+                <button
+                  onClick={() => { setMenuOpen(null); onLookUpElevations(r.id); }}
+                  className="rfs-opt"
+                  title={`${missingGseCounts.get(r.id)!.toLocaleString()} wells have no ground surface elevation`}
+                >
+                  <Mountain size={12} />
+                  <span>Look up missing elevations</span>
+                </button>
+              )}
               {!readOnly && (
                 <button
                   onClick={() => startDelete(`region-${r.id}`)}
